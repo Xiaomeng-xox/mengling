@@ -1011,14 +1011,29 @@ public final class MengVpnService extends VpnService {
       return "VPN 连接";
     }
 
+    private final class RetryState {
+      boolean nativeUnsafe, probeStarted;
+      long retry = 250, nextEnrollmentAt;
+      String deviceId = "", registrationState = "";
+    }
+
+    private final class Attempt {
+      HevBridge bridge;
+      boolean startAttempted;
+      OutsideVpn nodeDnsOwner, businessDnsOwner;
+      java.io.File config;
+      String stage = "native_load";
+      final long begin = SystemClock.elapsedRealtime();
+      boolean denied, dnsFailed, manual;
+      String failureDetail = "等待重试";
+      int registrationCode;
+    }
+
     private void runLocked() {
       ParcelFileDescriptor tun = null;
       ConnectivityManager cm = null;
       ConnectivityManager.NetworkCallback callback = null;
-      boolean nativeUnsafe = false;
-      long retry = 250, nextEnrollmentAt = 0;
-      String deviceId = "", registrationState = "", terminalDetail = "点击启动 · 长按测速";
-      boolean probeStarted = false;
+      String terminalDetail = "点击启动 · 长按测速";
       try {
         if (cancelled)
           return;
@@ -1099,678 +1114,101 @@ public final class MengVpnService extends VpnService {
             Diagnostics.failure(TAG, "network_callback", e, -1);
           }
         }
-        while (!cancelled) {
-          HevBridge bridge = null;
-          boolean startAttempted = false, started = false;
-          OutsideVpn nodeDnsOwner = null, businessDnsOwner = null;
-          java.io.File config = null;
-          String stage = "native_load";
-          if (health != null)
-            health.attempt();
-          long begin = SystemClock.elapsedRealtime();
-          boolean denied = false;
-          String failureDetail = "等待重试";
-          boolean dnsFailed = false, manual = false;
-          int registrationCode = 0;
-          manualRetry = false;
-          try {
-            if (nativeUnsafe)
-              throw new IOException("native_stop_unconfirmed");
-            stage = "physical_network";
-            healthPhase("physical_network", 60000);
-            publishStatus("正在检查底层网络", "选择 Wi-Fi / 蜂窝网络");
-            choosePhysical(cm);
-            final long epoch = networkEpoch.get();
-            budget = new VpnSettings.Budget(MengVpnService.this);
-            final OutsideVpn transportSockets = new OutsideVpn(Session.this, epoch, false);
-            nodeDnsOwner = transportSockets;
-            final OutsideVpn directDnsSockets = new OutsideVpn(Session.this, epoch, true, true);
-            final OutsideVpn directTcpSockets = new OutsideVpn(Session.this, epoch, true);
-            businessDnsOwner = directDnsSockets;
-            stage = "device_keys";
-            healthPhase("device_keys", 60000);
-            publishStatus("正在检查设备身份", "VPN 安全阻断已启用");
-            final DeviceIdentity identity = DeviceIdentity.loadOrCreate(getApplicationContext());
-            deviceId = identity.getDeviceId();
-            stage = "node_dns";
-            healthPhase("node_dns", 60000);
-            okhttp3.HttpUrl endpoint = okhttp3.HttpUrl.parse(origin);
-            if (endpoint == null || !"https".equals(endpoint.scheme()))
-              throw new IOException("node_endpoint");
-            final String node = endpoint.host();
-            final java.util.List<InetAddress> hostMapping = bootstrapAddress == null && !Routing.literal(node)
-                ? dnsProfile.addresses(node)
-                : null;
-            final String bootstrapMode = bootstrapAddress != null
-                ? "explicit_ipv4"
-                : Routing.literal(node)
-                    ? "literal_ip"
-                    : hostMapping != null
-                        ? "configured_hosts"
-                        : systemNodeDns ? "encrypted_then_system" : "encrypted_only";
-            publishStatus("正在准备节点地址", "节点加密优先 · 保留 TLS 域名验证");
-            Diagnostics.event(TAG, "node_bootstrap", bootstrapMode, -1);
-            long dnsStart = SystemClock.elapsedRealtime();
-            final boolean[] bootstrapFallback = {false};
-            final java.util.List<InetAddress> resolved = hostMapping != null
-                ? hostMapping
-                : NodeBootstrap.resolve(
-                    node,
-                    bootstrapAddress,
-                    systemNodeDns,
-                    new NodeBootstrap.SystemLookup() {
-                      public InetAddress[] resolve(String name)
-                          throws java.net.UnknownHostException {
-                        try {
-                          transportSockets.check();
-                          bootstrapFallback[0] = true;
-                          publishStatus("DNS 隐私降级 · 节点系统解析", "加密 DNS 不可用，系统 DNS 可能明文");
-                          InetAddress[] result = transportSockets.network.getAllByName(name);
-                          transportSockets.check();
-                          return result;
-                        } catch (java.net.UnknownHostException e) {
-                          throw e;
-                        } catch (IOException e) {
-                          // SystemLookup permits UnknownHostException only. Preserve the
-                          // network guard failure and never return addresses from a stale
-                          // epoch.
-                          java.net.UnknownHostException failure = new java.net.UnknownHostException(e.getMessage());
-                          failure.initCause(e);
-                          throw failure;
-                        }
-                      }
-                    },
-                    nodeCache,
-                    epoch,
-                    transportSockets);
-            final boolean localV6 = hasIpv6Route(cm, underlying);
-            final java.util.List<InetAddress> ips = new java.util.ArrayList<InetAddress>();
-            for (InetAddress address : resolved)
-              if (!(address instanceof java.net.Inet6Address) || localV6)
-                ips.add(address);
-            if (ips.isEmpty())
-              throw new IOException("node_address_family_unavailable");
-            Diagnostics.event(TAG, "node_dns", "ok", SystemClock.elapsedRealtime() - dnsStart);
-            transportSockets.check();
-            if (cancelled)
-              return;
-            carriers = new RelayCarriers(
-                transportSockets,
-                new okhttp3.Dns() {
-                  public java.util.List<InetAddress> lookup(String name)
-                      throws java.net.UnknownHostException {
-                    if (!node.equalsIgnoreCase(name) || ips.isEmpty())
-                      throw new java.net.UnknownHostException("node_dns_pinned");
-                    return ips;
-                  }
-                },
-                origin,
-                authId,
-                identity,
-                settings.udpRelay && settings.h2Udp,
-                requireHybrid);
-            if (cancelled)
-              return;
-            // Authentication first. A typed unregistered result from the expected
-            // server is the ONLY path to enrollment. No retry on generic 403/timeout.
-            stage = "dual_auth";
-            healthPhase("dual_auth", 60000);
-            publishStatus("正在进行双签认证", "P-384 + ML-DSA-65");
-            try {
-              carriers.control.authenticate(origin, authId, identity);
-            } catch (AuthClient.AuthNotRegistered missing) {
-              if (cancelled)
-                return;
-              if (SystemClock.elapsedRealtime() < nextEnrollmentAt)
-                throw missing;
-              nextEnrollmentAt = SystemClock.elapsedRealtime() + 120000L;
-              stage = "registration";
-              healthPhase("registration", 60000);
-              publishStatus("设备尚未注册", "正在提交双签注册申请");
-              registrationState = carriers.control.register(origin, identity, authId);
-              Diagnostics.event(TAG, "registration_state", registrationState, -1);
-              if (health != null)
-                Diagnostics.health("identity_enroll", " submitted=1");
-              if (!"authorized".equals(registrationState))
-                throw new AuthClient.AuthDenied(registrationState);
-              stage = "dual_auth";
-              healthPhase("dual_auth", 60000);
-              carriers.control.authenticate(origin, authId, identity);
-            }
-            registrationState = "authorized";
-            if (health != null)
-              Diagnostics.health("identity_auth", " authorized=1");
-            stage = "carrier_start";
-            healthPhase("carrier_start", 60000);
-            publishStatus("正在建立传输通道", "初始化独立 H2 载体");
-            carriers.startAfterControl();
-            if (cancelled)
-              return;
-            if (epoch != networkEpoch.get())
-              throw new IOException("network_changed");
-            stage = "relay_status";
-            healthPhase("relay_status", 60000);
-            publishStatus("正在检查服务端能力", "核对 DNS、授权及转发能力");
-            final LocalDnsGate localDns = new LocalDnsGate(dnsProfile);
-            socks = new LocalSocks(
-                carriers.control,
-                origin,
-                rules,
-                settings,
-                traffic.stats,
-                carriers,
-                budget,
-                new LocalSocks.DirectSockets() {
-                  public Socket tcp() throws IOException {
-                    return directTcpSockets.createSocket();
-                  }
+        runConnections(cm, tun);
+      } catch (Exception e) {
+        if (!cancelled) {
+          Diagnostics.failure(TAG, "tun_guard", e, -1);
+          terminalDetail = "TUN 建立失败 · " + Diagnostics.kind(e);
+        }
+      } finally {
+        finishSession(cm, callback, tun, terminalDetail);
+      }
+    }
 
-                  public byte[] dns(byte[] query) throws IOException {
-                    if (!directAllowed(epoch))
-                      throw new IOException("direct_guard");
-                    byte[] answer = localDns.exchange(query, directDnsSockets);
-                    if (!directAllowed(epoch))
-                      throw new IOException("direct_guard");
-                    return answer;
-                  }
+    private void finishSession(ConnectivityManager cm, ConnectivityManager.NetworkCallback callback,
+        ParcelFileDescriptor tun, String terminalDetail) {
+      healthPhase("session_cleanup", 45000);
+      cancelled = true;
+      Thread.interrupted();
+      if (cm != null && callback != null)
+        try {
+          cm.unregisterNetworkCallback(callback);
+        } catch (RuntimeException ignored) {
+        }
+      closeProtectedSockets();
+      closeTransports();
+      if (tun != null)
+        try {
+          tun.close();
+        } catch (Exception e) {
+          Diagnostics.exception(TAG, "tun_close", e);
+        }
+      try {
+        traffic.finish();
+      } catch (RuntimeException e) {
+        Diagnostics.exception(TAG, "traffic_finish", e);
+      } finally {
+        worker = null;
+      }
+      Diagnostics.event(TAG, "stop_cleanup", "complete", -1);
+      boolean failed = tun == null && !"正在断开".equals(status);
+      finish(failed ? "VPN 启动失败" : "未连接", failed ? terminalDetail : "点击启动 · 长按测速");
+    }
 
-                  public H3Lane.Transport quic(InetSocketAddress endpoint) throws IOException {
-                    transportSockets.check();
-                    final java.net.DatagramSocket d = newProtectedDatagram(epoch, true);
-                    try {
-                      d.bind(new InetSocketAddress(0));
-                      if (!protect(d))
-                        throw new IOException("protect_h3");
-                      transportSockets.network.bindSocket(d);
-                      settings.applyUdpBuffer(d);
-                      d.connect(endpoint);
-                      transportSockets.check();
-                      final android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.fromDatagramSocket(d);
-                      if (fd == null)
-                        throw new IOException("h3_fd");
-                      return new H3Lane.Transport() {
-                        public int fd() {
-                          return fd.getFd();
-                        }
-
-                        public void close() throws IOException {
-                          try {
-                            fd.close();
-                          } finally {
-                            d.close();
-                          }
-                        }
-                      };
-                    } catch (IOException e) {
-                      d.close();
-                      throw e;
-                    } catch (RuntimeException e) {
-                      d.close();
-                      throw e;
-                    }
-                  }
-
-                  public java.net.DatagramSocket udp() throws IOException {
-                    if (!directAllowed(epoch))
-                      throw new IOException("direct_guard");
-                    java.net.DatagramSocket d = newProtectedDatagram(epoch, false);
-                    try {
-                      d.bind(new InetSocketAddress(0));
-                      if (!protect(d))
-                        throw new IOException("protect_udp");
-                      transportSockets.network.bindSocket(d);
-                      transportSockets.check();
-                      if (!directAllowed(epoch))
-                        throw new IOException("direct_guard");
-                      return d;
-                    } catch (IOException e) {
-                      d.close();
-                      throw e;
-                    } catch (RuntimeException e) {
-                      d.close();
-                      throw e;
-                    }
-                  }
-                });
-            socks.requireH3Hybrid(requireHybrid);
-            socks.networkFeatures(localV6, systemBusinessDns);
-            socks.configureDirectAudit(auditDirect);
-            socks.configureRemoteDns(remoteSpec, compareDns);
-            socks.status();
-            socks.start();
-            stage = "native_load";
-            healthPhase("native_load", 60000);
-            publishStatus("正在启动 Hev", "建立本地数据通道");
-            bridge = new HevBridge(MengVpnService.this);
-            Routing.compile(rules);
-            stage = "hev_config";
-            healthPhase("hev_config", 60000);
-            java.io.File[] stale = getCacheDir().listFiles();
-            if (stale != null)
-              for (java.io.File f : stale)
-                if (f.getName().startsWith("hev-") && f.getName().endsWith(".yaml"))
-                  f.delete();
-            config = java.io.File.createTempFile("hev-", ".yaml", getCacheDir());
-            java.io.FileOutputStream out = new java.io.FileOutputStream(config);
-            try {
-              out.write(socks.config().getBytes("UTF-8"));
-              out.getFD().sync();
-            } finally {
-              out.close();
-            }
-            if (cancelled)
-              return;
-            stage = "hev_start";
-            healthPhase("hev_start", 60000);
-            startAttempted = true;
-            started = bridge.start(config.getAbsolutePath(), tun.getFd());
-            if (!started)
-              throw new IOException("hev_start_failed");
-            Thread.sleep(400);
-            if (!bridge.running() || !socks.healthy())
-              throw new IOException("hev_early_exit");
-            if (epoch != networkEpoch.get())
-              throw new IOException("network_changed");
-            Diagnostics.event(TAG, "hev_ready", "ok", SystemClock.elapsedRealtime() - begin);
-            testFactory = transportSockets;
-            connected = Session.this;
-            publishStatus(
-                bootstrapFallback[0]
-                    ? "已连接 · 节点 DNS 曾降级"
-                    : socks.ipv6Ready() ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
-                "出口 IP：" + traffic.stats.egress);
-            retry = 250;
-            final LocalSocks egressOwner = socks;
-            traffic.stats.egress = "检测中";
-            new Thread(
-                new Runnable() {
-                  public void run() {
-                    String ip = egressOwner.probeEgress(
-                        getSharedPreferences(PREFS, MODE_PRIVATE).getInt(EGRESS_MODE, 0));
-                    synchronized (Session.this) {
-                      if (!cancelled && socks == egressOwner && epoch == networkEpoch.get())
-                        traffic.stats.egress = ip;
-                    }
-                  }
-                },
-                "ML-Egress")
-                .start();
-            if (!probeStarted) {
-              probeStarted = true;
-              optionalQuery(endpoint, carriers);
-            }
-            final android.content.SharedPreferences healthPrefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-            traffic.stats.connectedAt = android.os.SystemClock.elapsedRealtime();
-            stage = "relay_monitor";
-            healthPhase("relay_monitor", 35000);
-            long healthUiNext = 0,
-                next = SystemClock.elapsedRealtime() + 5000,
-                checkpoint = SystemClock.elapsedRealtime() + 10000,
-                diagnosticSample = SystemClock.elapsedRealtime() + 30000;
-            boolean udpReady = socks.udpReady();
-            long degradedSince = 0;
-            boolean wasDnsDegraded = bootstrapFallback[0], wasV6 = socks.ipv6Ready();
-            while (!cancelled) {
-              Thread.sleep(250);
-              if (health != null)
-                health.beat();
-              if (epoch != networkEpoch.get())
-                throw new IOException("network_changed");
-              if (!physicalUsable(cm, underlying, false))
-                throw new IOException("network_changed");
-              if (!bridge.running() || !socks.healthy())
-                throw new IOException("hev_or_socks_stopped");
-              socks.expireDirect();
-              if (carriers.denied())
-                throw new AuthClient.AuthDenied();
-              long end = traffic.stats.authorizationDeadline;
-              if (end != Long.MAX_VALUE
-                  && end != Long.MIN_VALUE
-                  && FlowStats.authorizationNow() - end >= 0)
-                throw new AuthClient.AuthDenied();
-              if (restartRequested) {
-                publishStatus("正在重启节点", "保留 VPN 安全阻断 · 释放旧承载");
-                break;
-              }
-              long now = SystemClock.elapsedRealtime();
-              if (now >= checkpoint) {
-                socks.pruneCaches();
-                transportSockets.dnsConnections().sweep();
-                directDnsSockets.dnsConnections().sweep();
-                try {
-                  traffic.checkpoint();
-                } catch (RuntimeException unavailable) {
-                  Diagnostics.failure(TAG, "traffic_checkpoint", unavailable, -1);
-                }
-                checkpoint = now + 10000;
-              }
-              if (now >= diagnosticSample) {
-                FlowStats f = traffic.stats;
-                Runtime rt = Runtime.getRuntime();
-                Diagnostics.sample(
-                    f.up.get(),
-                    f.down.get(),
-                    f.active.get(),
-                    f.udpFlows.get(),
-                    f.udpDropped.get(),
-                    f.udpMalformed.get(),
-                    f.udpOversized.get(),
-                    f.udpExpired.get(),
-                    f.rejected.get(),
-                    f.dnsFail.get(),
-                    f.dnsMs.get(),
-                    rt.totalMemory() - rt.freeMemory());
-                diagnosticSample = now + 30000;
-              }
-
-              if (now >= healthUiNext) {
-                healthUiNext = now + 1000;
-                int tracked;
-                synchronized (protectedSockets) {
-                  tracked = protectedSockets.size() + protectedDatagrams.size();
-                }
-                socks.sampleBudget(tracked);
-                boolean viewing = FlowPanel.viewingHealth();
-                if (FlowPanel.wantsHealth(healthPrefs, viewing)) {
-                  try {
-                    socks.healthUi();
-                    if (!viewing)
-                      traffic.stats.offPanelSamples++;
-                    traffic.stats.healthUiAt = now;
-                  } catch (RuntimeException unavailable) {
-                    traffic.stats.stopSampling();
-                  }
-                } else if (traffic.stats.healthUiAt != 0) {
-                  traffic.stats.stopSampling();
-                }
-              }
-              if (health != null)
-                try {
-                  health.sample(traffic.stats, socks, carriers, networkEpoch.get(), cm, underlying);
-                } catch (RuntimeException e) {
-                  Diagnostics.failure("health", "sample", e, -1);
-                }
-              // Application-level status probe rather than OkHttp's all-lane fixed PING timeout.
-              if (now >= next) {
-                if (health != null)
-                  healthPhase("control_probe", 35000);
-                try {
-                  carriers.maintainControl();
-                  socks.status();
-                } catch (AuthClient.AuthDenied e) {
-                  throw e;
-                } catch (LocalSocks.RelayDenied e) {
-                  throw e;
-                } catch (Exception transientFailure) {
-                  Diagnostics.failure(TAG, "control_recover", transientFailure, -1);
-                  carriers.control.requireCarrierAuth();
-                }
-                if (!carriers.usable()) {
-                  if (degradedSince == 0) {
-                    degradedSince = now;
-                    publishStatus("传输通道正在恢复", "保留健康连接 · 不回落直连");
-                  }
-                  // A known draining business carrier may finish within the bounded drain interval.
-                  // Explicit denial, expiry, network change and direct guard still take priority.
-                  long recoveryLimit = carriers.hasDrainingBusiness() ? 30000 : 8000;
-                  if (SystemClock.elapsedRealtime() - degradedSince > recoveryLimit)
-                    throw new IOException("carrier_unavailable");
-                } else if (degradedSince != 0) {
-                  degradedSince = 0;
-                  publishStatus(
-                      socks.ipv6Ready() ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
-                      "通道已恢复 · 出口 IP：" + traffic.stats.egress);
-                }
-                socks.networkFeatures(hasIpv6Route(cm, underlying), systemBusinessDns);
-                boolean currentDnsDegraded = socks.dnsDegraded(), currentV6 = socks.ipv6Ready();
-                if (degradedSince == 0
-                    && (currentDnsDegraded != wasDnsDegraded || currentV6 != wasV6))
-                  publishStatus(
-                      currentDnsDegraded
-                          ? "已连接 · DNS 隐私降级"
-                          : currentV6 ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
-                      currentDnsDegraded
-                          ? "系统 DNS 可能明文 · 查看诊断日志"
-                          : "出口 IP：" + traffic.stats.egress);
-                wasDnsDegraded = currentDnsDegraded;
-                wasV6 = currentV6;
-                boolean currentUdp = socks.udpReady();
-                if (settings.udpRelay && currentUdp != udpReady) {
-                  Diagnostics.event(
-                      socks.useH2Udp() ? "h2" : "h3",
-                      "udp_lane",
-                      currentUdp ? "recovered" : "degraded",
-                      -1);
-                  udpReady = currentUdp;
-                }
-                next = SystemClock.elapsedRealtime() + (degradedSince == 0 ? 2000 : 500);
-                if (health != null)
-                  healthPhase("relay_monitor", 35000);
-              }
-            }
-          } catch (Exception e) {
-            if (!cancelled) {
-              denied = e instanceof AuthClient.AuthDenied;
-              dnsFailed = "node_dns".equals(stage);
-              if (!denied
-                  && !dnsFailed
-                  && !(e instanceof AuthClient.RegistrationRejected)
-                  && ("registration".equals(stage)
-                      || "dual_auth".equals(stage)
-                      || "carrier_start".equals(stage)
-                      || "relay_monitor".equals(stage)))
-                nodeCache.clear();
-              if (denied) {
-                String status = ((AuthClient.AuthDenied) e).status;
-                registrationState = status;
-                Diagnostics.event(TAG, "authorization_state", status, -1);
-                if (health != null)
-                  Diagnostics.health(
-                      "identity_auth",
-                      " authorized=0 pending="
-                          + ("pending".equals(status) ? 1 : 0)
-                          + " expired="
-                          + ("expired".equals(status) ? 1 : 0)
-                          + " revoked="
-                          + ("revoked".equals(status) ? 1 : 0)
-                          + " unregistered="
-                          + ("unregistered".equals(status) ? 1 : 0));
-              }
-              if (e instanceof AuthClient.RegistrationRejected) {
-                AuthClient.RegistrationRejected rejected = (AuthClient.RegistrationRejected) e;
-                registrationCode = rejected.code;
-                manual = RegistrationIssue.manual(registrationCode);
-                failureDetail = RegistrationIssue.description(registrationCode, rejected.proof);
-
-              } else if (denied) {
-                manual = "revoked".equals(registrationState) || "unknown".equals(registrationState);
-                failureDetail = "pending".equals(registrationState)
-                    ? "设备已注册，等待管理员批准；每 15 秒检查授权。"
-                    : "expired".equals(registrationState)
-                        ? "授权已到期，请管理员续期。"
-                        : "revoked".equals(registrationState)
-                            ? "授权已撤销，请联系管理员；不会自动重注册。"
-                            : "unregistered".equals(registrationState)
-                                ? "尚未注册，等待注册冷却后重试。"
-                                : "unknown".equals(registrationState)
-                                    ? "授权未确认或服务端版本不兼容，请检查服务端后重试。"
-                                    : "正在重新核对服务端授权状态。";
-              } else if (e instanceof AuthClient.ServerIdentityMismatch) {
-                manual = true;
-                failureDetail = "节点身份标识与服务端不一致，请断开后重新导入服务端最新节点链接。不要关闭身份检查。";
-              } else if ("auth_protocol_mismatch".equals(e.getMessage())) {
-                manual = true;
-                failureDetail = "服务端认证协议不兼容，请更新服务端；不会自动注册。";
-              } else if ("auth_proof_rejected".equals(e.getMessage())) {
-                manual = true;
-                failureDetail = "双签认证验证被拒绝，请管理员核查服务端身份与授权后重试。";
-              } else if ("device_keys".equals(stage)) {
-                manual = true;
-                failureDetail = "本地双签身份读取或校验失败，请检查身份自检；不会清除已有密钥。";
-              } else if (dnsFailed) {
-                failureDetail = systemNodeDns ? "加密及系统节点解析失败 · 保持阻断" : "节点加密解析失败 · 保持阻断";
-              } else if (e instanceof LocalSocks.RelayDenied) {
-                failureDetail = "服务端能力检查 · " + e.getMessage();
-              } else if ("native_stop_unconfirmed".equals(e.getMessage()))
-                failureDetail = "Hev 停止状态未确认 · 请主动断开后重启";
-              else if ("network_changed".equals(e.getMessage()))
-                failureDetail = "网络已变化 · 重新建立连接";
-              else if ("authorization_expiry_missing".equals(e.getMessage()))
-                failureDetail = "服务端授权有效期缺失或无效";
-              else if ("hev_start_failed".equals(e.getMessage())
-                  || "hev_early_exit".equals(e.getMessage()))
-                failureDetail = "Hev 启动失败或过早退出";
-              else {
-                String kind = Diagnostics.kind(e);
-                if ("connect_refused".equals(kind))
-                  failureDetail = "节点拒绝连接 · 检查服务端监听";
-                else if ("network_unreachable".equals(kind))
-                  failureDetail = "节点网络不可达 · 检查网络";
-                else if ("tls_hybrid_policy_failed".equals(kind))
-                  failureDetail = "强制混合密钥协商不可用 · 保持安全阻断";
-                else if ("tls_handshake_failed".equals(kind) || "tls_failed".equals(kind))
-                  failureDetail = "TLS 握手失败 · 检查双端安全配置";
-                else
-                  failureDetail = stageLabel(stage) + " · " + kind;
-              }
-              Diagnostics.failure(TAG, stage, e, SystemClock.elapsedRealtime() - begin);
-            }
-          } catch (LinkageError e) {
-            if (!cancelled) {
-              nativeUnsafe = startAttempted;
-              failureDetail = stageLabel(stage) + " · " + Diagnostics.kind(e);
-              Diagnostics.failure(TAG, stage, e, -1);
-            }
-          } finally {
-            healthPhase("transport_cleanup", 45000);
-            Thread.interrupted();
-            // Close direct and relay sockets before native shutdown; retain TUN ownership.
-            if (connected == Session.this)
-              connected = null;
-            testFactory = null;
-            LocalSocks old = socks;
-            traffic.stats.authorizationDeadline = Long.MIN_VALUE;
-            if (nodeDnsOwner != null)
-              nodeDnsOwner.closeDns();
-            if (businessDnsOwner != null)
-              businessDnsOwner.closeDns();
-            synchronized (protectedSockets) {
-              networkEpoch.incrementAndGet();
-            }
-            closeTransports();
-            closeProtectedSockets();
-            synchronized (Session.this) {
-              socks = null;
-              traffic.stats.connectedAt = traffic.stats.quotaAt = 0;
-              traffic.stats.resetRemote();
-              traffic.stats.stopSampling();
-              traffic.stats.egress = "阻断 / 待恢复";
-            }
-            carriers = null;
-            if (startAttempted && bridge != null) {
-              try {
-                if (!bridge.stop() || bridge.running())
-                  nativeUnsafe = true;
-              } catch (Exception e) {
-                nativeUnsafe = true;
-                Diagnostics.failure(TAG, "hev_stop", e, -1);
-              } catch (LinkageError e) {
-                nativeUnsafe = true;
-                Diagnostics.failure(TAG, "hev_stop", e, -1);
-              }
-            }
-            if (old != null)
-              try {
-                old.awaitStopped();
-              } catch (RuntimeException e) {
-                Diagnostics.exception(TAG, "socks_await", e);
-              }
-            if (health != null)
-              try {
-                int tracked;
-                synchronized (protectedSockets) {
-                  tracked = protectedSockets.size() + protectedDatagrams.size();
-                }
-                health.cleanup(old, nativeUnsafe, tracked);
-              } catch (RuntimeException e) {
-                Diagnostics.failure("health", "cleanup_sample", e, -1);
-              }
-            try {
-              traffic.checkpoint();
-            } catch (RuntimeException e) {
-              Diagnostics.exception(TAG, "traffic_checkpoint", e);
-            }
-            traffic.stats.resetRemote();
-            traffic.stats.stopSampling();
-            traffic.stats.egress = "阻断 / 待恢复";
-            traffic.stats.healthAssociations = -1;
-            traffic.stats.healthQueueBytes = -1;
-            traffic.stats.healthQueuePeak = -1;
-            traffic.stats.authorizationDeadline = Long.MIN_VALUE;
-            if (config != null && !config.delete())
-              Diagnostics.event(TAG, "config_delete", "failed", -1);
+    private void runConnections(ConnectivityManager cm, ParcelFileDescriptor tun) {
+      RetryState state = new RetryState();
+      while (!cancelled) {
+        if (health != null)
+          health.attempt();
+        Attempt attempt = new Attempt();
+        manualRetry = false;
+        try {
+          if (!connectAndMonitor(cm, tun, state, attempt))
+            return;
+        } catch (Exception e) {
+          if (!cancelled)
+            handleFailure(state, attempt, e);
+        } catch (LinkageError e) {
+          if (!cancelled) {
+            state.nativeUnsafe = attempt.startAttempted;
+            attempt.failureDetail = stageLabel(attempt.stage) + " · " + Diagnostics.kind(e);
+            Diagnostics.failure(TAG, attempt.stage, e, -1);
           }
-          if (cancelled)
-            break;
-          if (restartRequested) {
-            restartRequested = false;
-            if (!nativeUnsafe && !denied && !manual) {
-              retry = 250;
-              Diagnostics.event(TAG, "user_restart", "reconnect", -1);
-              continue;
-            }
-          }
-          // A permanent server rejection is not a network outage. Keep the TUN,
-          // release transport resources, and wait for an explicit user retry.
-          String label = nativeUnsafe
-              ? "VPN 安全阻断 · 原生状态异常"
-              : manual
-                  ? "需处理 · 安全阻断"
-                  : registrationCode == 429
-                      ? "注册限流 · 安全阻断"
-                      : registrationCode != 0
-                          ? "注册暂不可用 · 安全阻断"
-                          : denied
-                              ? "等待管理员授权 · 安全阻断"
-                              : dnsFailed ? "节点地址不可用 · 安全阻断" : "VPN 安全阻断 · 正在恢复";
-          publishStatus(
-              label,
-              failureDetail
-                  + (denied && !deviceId.isEmpty() ? "\n设备 ID：" + deviceId : "")
-                  + (manual && !nativeUnsafe ? "\n点击此处查看及重试" : ""));
-          if (manual && !nativeUnsafe) {
-            healthPhase("manual_wait", 35000);
-            Diagnostics.event(TAG, "manual_retry", "blocked", -1);
-            while (!cancelled && !manualRetry) {
-              if (health != null)
-                health.beat();
-              try {
-                Thread.sleep(250);
-              } catch (InterruptedException e) {
-                if (cancelled)
-                  break;
-              }
-            }
-            if (cancelled)
-              break;
-            // Explicit retry does not bypass the registration rate/cooldown.
-            retry = 250;
-            Diagnostics.event(TAG, "manual_retry", "requested", -1);
+        } finally {
+          cleanupAttempt(state, attempt);
+        }
+        if (cancelled)
+          break;
+        if (restartRequested) {
+          restartRequested = false;
+          if (!state.nativeUnsafe && !attempt.denied && !attempt.manual) {
+            state.retry = 250;
+            Diagnostics.event(TAG, "user_restart", "reconnect", -1);
             continue;
           }
-          long delay = denied ? 15000 : nativeUnsafe ? 30000 : retry;
-          retry = Math.min(30000, retry * 2);
-          if (dnsFailed)
-            delay = Math.max(delay, 1000);
-          if (registrationCode != 0)
-            delay = Math.max(delay, RegistrationIssue.retryDelay(registrationCode));
-          if (!denied && !nativeUnsafe)
-            delay += java.util.concurrent.ThreadLocalRandom.current().nextInt(150);
-          healthPhase("retry_wait", 35000);
-          if (health != null)
-            Diagnostics.health("retry_delay", " ms=" + delay);
-          long until = SystemClock.elapsedRealtime() + delay;
-          while (!cancelled && SystemClock.elapsedRealtime() < until) {
+        }
+        // A permanent server rejection is not a network outage. Keep the TUN,
+        // release transport resources, and wait for an explicit user retry.
+        String label = state.nativeUnsafe
+            ? "VPN 安全阻断 · 原生状态异常"
+            : attempt.manual
+                ? "需处理 · 安全阻断"
+                : attempt.registrationCode == 429
+                    ? "注册限流 · 安全阻断"
+                    : attempt.registrationCode != 0
+                        ? "注册暂不可用 · 安全阻断"
+                        : attempt.denied
+                            ? "等待管理员授权 · 安全阻断"
+                            : attempt.dnsFailed ? "节点地址不可用 · 安全阻断" : "VPN 安全阻断 · 正在恢复";
+        publishStatus(
+            label,
+            attempt.failureDetail
+                + (attempt.denied && !state.deviceId.isEmpty() ? "\n设备 ID：" + state.deviceId : "")
+                + (attempt.manual && !state.nativeUnsafe ? "\n点击此处查看及重试" : ""));
+        if (attempt.manual && !state.nativeUnsafe) {
+          healthPhase("manual_wait", 35000);
+          Diagnostics.event(TAG, "manual_retry", "blocked", -1);
+          while (!cancelled && !manualRetry) {
             if (health != null)
               health.beat();
             try {
@@ -1780,40 +1218,645 @@ public final class MengVpnService extends VpnService {
                 break;
             }
           }
+          if (cancelled)
+            break;
+          // Explicit retry does not bypass the registration rate/cooldown.
+          state.retry = 250;
+          Diagnostics.event(TAG, "manual_retry", "requested", -1);
+          continue;
         }
-      } catch (Exception e) {
-        if (!cancelled) {
-          Diagnostics.failure(TAG, "tun_guard", e, -1);
-          terminalDetail = "TUN 建立失败 · " + Diagnostics.kind(e);
-        }
-      } finally {
-        healthPhase("session_cleanup", 45000);
-        cancelled = true;
-        Thread.interrupted();
-        if (cm != null && callback != null)
+        long delay = attempt.denied ? 15000 : state.nativeUnsafe ? 30000 : state.retry;
+        state.retry = Math.min(30000, state.retry * 2);
+        if (attempt.dnsFailed)
+          delay = Math.max(delay, 1000);
+        if (attempt.registrationCode != 0)
+          delay = Math.max(delay, RegistrationIssue.retryDelay(attempt.registrationCode));
+        if (!attempt.denied && !state.nativeUnsafe)
+          delay += java.util.concurrent.ThreadLocalRandom.current().nextInt(150);
+        healthPhase("retry_wait", 35000);
+        if (health != null)
+          Diagnostics.health("retry_delay", " ms=" + delay);
+        long until = SystemClock.elapsedRealtime() + delay;
+        while (!cancelled && SystemClock.elapsedRealtime() < until) {
+          if (health != null)
+            health.beat();
           try {
-            cm.unregisterNetworkCallback(callback);
-          } catch (RuntimeException ignored) {
+            Thread.sleep(250);
+          } catch (InterruptedException e) {
+            if (cancelled)
+              break;
           }
-        closeProtectedSockets();
-        closeTransports();
-        if (tun != null)
-          try {
-            tun.close();
-          } catch (Exception e) {
-            Diagnostics.exception(TAG, "tun_close", e);
-          }
-        try {
-          traffic.finish();
-        } catch (RuntimeException e) {
-          Diagnostics.exception(TAG, "traffic_finish", e);
-        } finally {
-          worker = null;
         }
-        Diagnostics.event(TAG, "stop_cleanup", "complete", -1);
-        boolean failed = tun == null && !"正在断开".equals(status);
-        finish(failed ? "VPN 启动失败" : "未连接", failed ? terminalDetail : "点击启动 · 长按测速");
       }
+    }
+
+    private boolean connectAndMonitor(ConnectivityManager cm, ParcelFileDescriptor tun,
+        RetryState state, Attempt attempt) throws Exception {
+      if (state.nativeUnsafe)
+        throw new IOException("native_stop_unconfirmed");
+      attempt.stage = "physical_network";
+      healthPhase("physical_network", 60000);
+      publishStatus("正在检查底层网络", "选择 Wi-Fi / 蜂窝网络");
+      choosePhysical(cm);
+      final long epoch = networkEpoch.get();
+      budget = new VpnSettings.Budget(MengVpnService.this);
+      final OutsideVpn transportSockets = new OutsideVpn(Session.this, epoch, false);
+      attempt.nodeDnsOwner = transportSockets;
+      final OutsideVpn directDnsSockets = new OutsideVpn(Session.this, epoch, true, true);
+      final OutsideVpn directTcpSockets = new OutsideVpn(Session.this, epoch, true);
+      attempt.businessDnsOwner = directDnsSockets;
+      attempt.stage = "device_keys";
+      healthPhase("device_keys", 60000);
+      publishStatus("正在检查设备身份", "VPN 安全阻断已启用");
+      final DeviceIdentity identity = DeviceIdentity.loadOrCreate(getApplicationContext());
+      state.deviceId = identity.getDeviceId();
+      attempt.stage = "node_dns";
+      healthPhase("node_dns", 60000);
+      okhttp3.HttpUrl endpoint = okhttp3.HttpUrl.parse(origin);
+      if (endpoint == null || !"https".equals(endpoint.scheme()))
+        throw new IOException("node_endpoint");
+      final String node = endpoint.host();
+      final java.util.List<InetAddress> hostMapping = bootstrapAddress == null && !Routing.literal(node)
+          ? dnsProfile.addresses(node)
+          : null;
+      final String bootstrapMode = bootstrapAddress != null
+          ? "explicit_ipv4"
+          : Routing.literal(node)
+              ? "literal_ip"
+              : hostMapping != null
+                  ? "configured_hosts"
+                  : systemNodeDns ? "encrypted_then_system" : "encrypted_only";
+      publishStatus("正在准备节点地址", "节点加密优先 · 保留 TLS 域名验证");
+      Diagnostics.event(TAG, "node_bootstrap", bootstrapMode, -1);
+      long dnsStart = SystemClock.elapsedRealtime();
+      final boolean[] bootstrapFallback = {false};
+      final java.util.List<InetAddress> resolved = hostMapping != null
+          ? hostMapping
+          : NodeBootstrap.resolve(
+              node,
+              bootstrapAddress,
+              systemNodeDns,
+              new NodeBootstrap.SystemLookup() {
+                public InetAddress[] resolve(String name)
+                    throws java.net.UnknownHostException {
+                  try {
+                    transportSockets.check();
+                    bootstrapFallback[0] = true;
+                    publishStatus("DNS 隐私降级 · 节点系统解析", "加密 DNS 不可用，系统 DNS 可能明文");
+                    InetAddress[] result = transportSockets.network.getAllByName(name);
+                    transportSockets.check();
+                    return result;
+                  } catch (java.net.UnknownHostException e) {
+                    throw e;
+                  } catch (IOException e) {
+                    // SystemLookup permits UnknownHostException only. Preserve the
+                    // network guard failure and never return addresses from a stale
+                    // epoch.
+                    java.net.UnknownHostException failure = new java.net.UnknownHostException(e.getMessage());
+                    failure.initCause(e);
+                    throw failure;
+                  }
+                }
+              },
+              nodeCache,
+              epoch,
+              transportSockets);
+      final boolean localV6 = hasIpv6Route(cm, underlying);
+      final java.util.List<InetAddress> ips = new java.util.ArrayList<InetAddress>();
+      for (InetAddress address : resolved)
+        if (!(address instanceof java.net.Inet6Address) || localV6)
+          ips.add(address);
+      if (ips.isEmpty())
+        throw new IOException("node_address_family_unavailable");
+      Diagnostics.event(TAG, "node_dns", "ok", SystemClock.elapsedRealtime() - dnsStart);
+      transportSockets.check();
+      if (cancelled)
+        return false;
+      carriers = new RelayCarriers(
+          transportSockets,
+          new okhttp3.Dns() {
+            public java.util.List<InetAddress> lookup(String name)
+                throws java.net.UnknownHostException {
+              if (!node.equalsIgnoreCase(name) || ips.isEmpty())
+                throw new java.net.UnknownHostException("node_dns_pinned");
+              return ips;
+            }
+          },
+          origin,
+          authId,
+          identity,
+          settings.udpRelay && settings.h2Udp,
+          requireHybrid);
+      if (cancelled)
+        return false;
+      // Authentication first. A typed unregistered result from the expected
+      // server is the ONLY path to enrollment. No retry on generic 403/timeout.
+      attempt.stage = "dual_auth";
+      healthPhase("dual_auth", 60000);
+      publishStatus("正在进行双签认证", "P-384 + ML-DSA-65");
+      try {
+        carriers.control.authenticate(origin, authId, identity);
+      } catch (AuthClient.AuthNotRegistered missing) {
+        if (cancelled)
+          return false;
+        if (SystemClock.elapsedRealtime() < state.nextEnrollmentAt)
+          throw missing;
+        state.nextEnrollmentAt = SystemClock.elapsedRealtime() + 120000L;
+        attempt.stage = "registration";
+        healthPhase("registration", 60000);
+        publishStatus("设备尚未注册", "正在提交双签注册申请");
+        state.registrationState = carriers.control.register(origin, identity, authId);
+        Diagnostics.event(TAG, "registration_state", state.registrationState, -1);
+        if (health != null)
+          Diagnostics.health("identity_enroll", " submitted=1");
+        if (!"authorized".equals(state.registrationState))
+          throw new AuthClient.AuthDenied(state.registrationState);
+        attempt.stage = "dual_auth";
+        healthPhase("dual_auth", 60000);
+        carriers.control.authenticate(origin, authId, identity);
+      }
+      state.registrationState = "authorized";
+      if (health != null)
+        Diagnostics.health("identity_auth", " authorized=1");
+      attempt.stage = "carrier_start";
+      healthPhase("carrier_start", 60000);
+      publishStatus("正在建立传输通道", "初始化独立 H2 载体");
+      carriers.startAfterControl();
+      if (cancelled)
+        return false;
+      if (epoch != networkEpoch.get())
+        throw new IOException("network_changed");
+      attempt.stage = "relay_status";
+      startLocalSocks(epoch, transportSockets, directDnsSockets, directTcpSockets, localV6);
+      attempt.stage = "native_load";
+      healthPhase("native_load", 60000);
+      publishStatus("正在启动 Hev", "建立本地数据通道");
+      attempt.bridge = new HevBridge(MengVpnService.this);
+      Routing.compile(rules);
+      attempt.stage = "hev_config";
+      healthPhase("hev_config", 60000);
+      java.io.File[] stale = getCacheDir().listFiles();
+      if (stale != null)
+        for (java.io.File f : stale)
+          if (f.getName().startsWith("hev-") && f.getName().endsWith(".yaml"))
+            f.delete();
+      attempt.config = java.io.File.createTempFile("hev-", ".yaml", getCacheDir());
+      java.io.FileOutputStream out = new java.io.FileOutputStream(attempt.config);
+      try {
+        out.write(socks.config().getBytes("UTF-8"));
+        out.getFD().sync();
+      } finally {
+        out.close();
+      }
+      if (cancelled)
+        return false;
+      attempt.stage = "hev_start";
+      healthPhase("hev_start", 60000);
+      attempt.startAttempted = true;
+      boolean started = attempt.bridge.start(attempt.config.getAbsolutePath(), tun.getFd());
+      if (!started)
+        throw new IOException("hev_start_failed");
+      Thread.sleep(400);
+      if (!attempt.bridge.running() || !socks.healthy())
+        throw new IOException("hev_early_exit");
+      if (epoch != networkEpoch.get())
+        throw new IOException("network_changed");
+      Diagnostics.event(TAG, "hev_ready", "ok", SystemClock.elapsedRealtime() - attempt.begin);
+      testFactory = transportSockets;
+      connected = Session.this;
+      publishStatus(
+          bootstrapFallback[0]
+              ? "已连接 · 节点 DNS 曾降级"
+              : socks.ipv6Ready() ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
+          "出口 IP：" + traffic.stats.egress);
+      state.retry = 250;
+      final LocalSocks egressOwner = socks;
+      traffic.stats.egress = "检测中";
+      new Thread(
+          new Runnable() {
+            public void run() {
+              String ip = egressOwner.probeEgress(
+                  getSharedPreferences(PREFS, MODE_PRIVATE).getInt(EGRESS_MODE, 0));
+              synchronized (Session.this) {
+                if (!cancelled && socks == egressOwner && epoch == networkEpoch.get())
+                  traffic.stats.egress = ip;
+              }
+            }
+          },
+          "ML-Egress")
+          .start();
+      if (!state.probeStarted) {
+        state.probeStarted = true;
+        optionalQuery(endpoint, carriers);
+      }
+      final android.content.SharedPreferences healthPrefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+      traffic.stats.connectedAt = android.os.SystemClock.elapsedRealtime();
+      attempt.stage = "relay_monitor";
+      healthPhase("relay_monitor", 35000);
+      monitorRelay(cm, epoch, attempt.bridge, transportSockets, directDnsSockets,
+          healthPrefs, bootstrapFallback[0]);
+      return true;
+    }
+
+    private void startLocalSocks(final long epoch, final OutsideVpn transportSockets,
+        final OutsideVpn directDnsSockets, final OutsideVpn directTcpSockets,
+        boolean localV6) throws Exception {
+      healthPhase("relay_status", 60000);
+      publishStatus("正在检查服务端能力", "核对 DNS、授权及转发能力");
+      final LocalDnsGate localDns = new LocalDnsGate(dnsProfile);
+      socks = new LocalSocks(
+          carriers.control,
+          origin,
+          rules,
+          settings,
+          traffic.stats,
+          carriers,
+          budget,
+          new LocalSocks.DirectSockets() {
+            public Socket tcp() throws IOException {
+              return directTcpSockets.createSocket();
+            }
+
+            public byte[] dns(byte[] query) throws IOException {
+              if (!directAllowed(epoch))
+                throw new IOException("direct_guard");
+              byte[] answer = localDns.exchange(query, directDnsSockets);
+              if (!directAllowed(epoch))
+                throw new IOException("direct_guard");
+              return answer;
+            }
+
+            public H3Lane.Transport quic(InetSocketAddress endpoint) throws IOException {
+              transportSockets.check();
+              final java.net.DatagramSocket d = newProtectedDatagram(epoch, true);
+              try {
+                d.bind(new InetSocketAddress(0));
+                if (!protect(d))
+                  throw new IOException("protect_h3");
+                transportSockets.network.bindSocket(d);
+                settings.applyUdpBuffer(d);
+                d.connect(endpoint);
+                transportSockets.check();
+                final android.os.ParcelFileDescriptor fd = android.os.ParcelFileDescriptor.fromDatagramSocket(d);
+                if (fd == null)
+                  throw new IOException("h3_fd");
+                return new H3Lane.Transport() {
+                  public int fd() {
+                    return fd.getFd();
+                  }
+
+                  public void close() throws IOException {
+                    try {
+                      fd.close();
+                    } finally {
+                      d.close();
+                    }
+                  }
+                };
+              } catch (IOException e) {
+                d.close();
+                throw e;
+              } catch (RuntimeException e) {
+                d.close();
+                throw e;
+              }
+            }
+
+            public java.net.DatagramSocket udp() throws IOException {
+              if (!directAllowed(epoch))
+                throw new IOException("direct_guard");
+              java.net.DatagramSocket d = newProtectedDatagram(epoch, false);
+              try {
+                d.bind(new InetSocketAddress(0));
+                if (!protect(d))
+                  throw new IOException("protect_udp");
+                transportSockets.network.bindSocket(d);
+                transportSockets.check();
+                if (!directAllowed(epoch))
+                  throw new IOException("direct_guard");
+                return d;
+              } catch (IOException e) {
+                d.close();
+                throw e;
+              } catch (RuntimeException e) {
+                d.close();
+                throw e;
+              }
+            }
+          });
+      socks.requireH3Hybrid(requireHybrid);
+      socks.networkFeatures(localV6, systemBusinessDns);
+      socks.configureDirectAudit(auditDirect);
+      socks.configureRemoteDns(remoteSpec, compareDns);
+      socks.status();
+      socks.start();
+    }
+
+    private void monitorRelay(ConnectivityManager cm, long epoch, HevBridge bridge,
+        OutsideVpn transportSockets, OutsideVpn directDnsSockets,
+        android.content.SharedPreferences healthPrefs, boolean bootstrapFallback) throws Exception {
+      long healthUiNext = 0,
+          next = SystemClock.elapsedRealtime() + 5000,
+          checkpoint = SystemClock.elapsedRealtime() + 10000,
+          diagnosticSample = SystemClock.elapsedRealtime() + 30000;
+      boolean udpReady = socks.udpReady();
+      long degradedSince = 0;
+      boolean wasDnsDegraded = bootstrapFallback, wasV6 = socks.ipv6Ready();
+      while (!cancelled) {
+        Thread.sleep(250);
+        if (health != null)
+          health.beat();
+        if (epoch != networkEpoch.get())
+          throw new IOException("network_changed");
+        if (!physicalUsable(cm, underlying, false))
+          throw new IOException("network_changed");
+        if (!bridge.running() || !socks.healthy())
+          throw new IOException("hev_or_socks_stopped");
+        socks.expireDirect();
+        if (carriers.denied())
+          throw new AuthClient.AuthDenied();
+        long end = traffic.stats.authorizationDeadline;
+        if (end != Long.MAX_VALUE
+            && end != Long.MIN_VALUE
+            && FlowStats.authorizationNow() - end >= 0)
+          throw new AuthClient.AuthDenied();
+        if (restartRequested) {
+          publishStatus("正在重启节点", "保留 VPN 安全阻断 · 释放旧承载");
+          break;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now >= checkpoint) {
+          socks.pruneCaches();
+          transportSockets.dnsConnections().sweep();
+          directDnsSockets.dnsConnections().sweep();
+          try {
+            traffic.checkpoint();
+          } catch (RuntimeException unavailable) {
+            Diagnostics.failure(TAG, "traffic_checkpoint", unavailable, -1);
+          }
+          checkpoint = now + 10000;
+        }
+        if (now >= diagnosticSample) {
+          FlowStats f = traffic.stats;
+          Runtime rt = Runtime.getRuntime();
+          Diagnostics.sample(
+              f.up.get(),
+              f.down.get(),
+              f.active.get(),
+              f.udpFlows.get(),
+              f.udpDropped.get(),
+              f.udpMalformed.get(),
+              f.udpOversized.get(),
+              f.udpExpired.get(),
+              f.rejected.get(),
+              f.dnsFail.get(),
+              f.dnsMs.get(),
+              rt.totalMemory() - rt.freeMemory());
+          diagnosticSample = now + 30000;
+        }
+
+        if (now >= healthUiNext) {
+          healthUiNext = now + 1000;
+          int tracked;
+          synchronized (protectedSockets) {
+            tracked = protectedSockets.size() + protectedDatagrams.size();
+          }
+          socks.sampleBudget(tracked);
+          boolean viewing = FlowPanel.viewingHealth();
+          if (FlowPanel.wantsHealth(healthPrefs, viewing)) {
+            try {
+              socks.healthUi();
+              if (!viewing)
+                traffic.stats.offPanelSamples++;
+              traffic.stats.healthUiAt = now;
+            } catch (RuntimeException unavailable) {
+              traffic.stats.stopSampling();
+            }
+          } else if (traffic.stats.healthUiAt != 0) {
+            traffic.stats.stopSampling();
+          }
+        }
+        if (health != null)
+          try {
+            health.sample(traffic.stats, socks, carriers, networkEpoch.get(), cm, underlying);
+          } catch (RuntimeException e) {
+            Diagnostics.failure("health", "sample", e, -1);
+          }
+        // Application-level status probe rather than OkHttp's all-lane fixed PING timeout.
+        if (now >= next) {
+          if (health != null)
+            healthPhase("control_probe", 35000);
+          try {
+            carriers.maintainControl();
+            socks.status();
+          } catch (AuthClient.AuthDenied e) {
+            throw e;
+          } catch (LocalSocks.RelayDenied e) {
+            throw e;
+          } catch (Exception transientFailure) {
+            Diagnostics.failure(TAG, "control_recover", transientFailure, -1);
+            carriers.control.requireCarrierAuth();
+          }
+          if (!carriers.usable()) {
+            if (degradedSince == 0) {
+              degradedSince = now;
+              publishStatus("传输通道正在恢复", "保留健康连接 · 不回落直连");
+            }
+            // A known draining business carrier may finish within the bounded drain interval.
+            // Explicit denial, expiry, network change and direct guard still take priority.
+            long recoveryLimit = carriers.hasDrainingBusiness() ? 30000 : 8000;
+            if (SystemClock.elapsedRealtime() - degradedSince > recoveryLimit)
+              throw new IOException("carrier_unavailable");
+          } else if (degradedSince != 0) {
+            degradedSince = 0;
+            publishStatus(
+                socks.ipv6Ready() ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
+                "通道已恢复 · 出口 IP：" + traffic.stats.egress);
+          }
+          socks.networkFeatures(hasIpv6Route(cm, underlying), systemBusinessDns);
+          boolean currentDnsDegraded = socks.dnsDegraded(), currentV6 = socks.ipv6Ready();
+          if (degradedSince == 0
+              && (currentDnsDegraded != wasDnsDegraded || currentV6 != wasV6))
+            publishStatus(
+                currentDnsDegraded
+                    ? "已连接 · DNS 隐私降级"
+                    : currentV6 ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
+                currentDnsDegraded
+                    ? "系统 DNS 可能明文 · 查看诊断日志"
+                    : "出口 IP：" + traffic.stats.egress);
+          wasDnsDegraded = currentDnsDegraded;
+          wasV6 = currentV6;
+          boolean currentUdp = socks.udpReady();
+          if (settings.udpRelay && currentUdp != udpReady) {
+            Diagnostics.event(
+                socks.useH2Udp() ? "h2" : "h3",
+                "udp_lane",
+                currentUdp ? "recovered" : "degraded",
+                -1);
+            udpReady = currentUdp;
+          }
+          next = SystemClock.elapsedRealtime() + (degradedSince == 0 ? 2000 : 500);
+          if (health != null)
+            healthPhase("relay_monitor", 35000);
+        }
+      }
+    }
+
+    private void handleFailure(RetryState state, Attempt attempt, Exception e) {
+      attempt.denied = e instanceof AuthClient.AuthDenied;
+      attempt.dnsFailed = "node_dns".equals(attempt.stage);
+      if (!attempt.denied
+          && !attempt.dnsFailed
+          && !(e instanceof AuthClient.RegistrationRejected)
+          && ("registration".equals(attempt.stage)
+              || "dual_auth".equals(attempt.stage)
+              || "carrier_start".equals(attempt.stage)
+              || "relay_monitor".equals(attempt.stage)))
+        nodeCache.clear();
+      if (attempt.denied) {
+        String status = ((AuthClient.AuthDenied) e).status;
+        state.registrationState = status;
+        Diagnostics.event(TAG, "authorization_state", status, -1);
+        if (health != null)
+          Diagnostics.health(
+              "identity_auth",
+              " authorized=0 pending="
+                  + ("pending".equals(status) ? 1 : 0)
+                  + " expired="
+                  + ("expired".equals(status) ? 1 : 0)
+                  + " revoked="
+                  + ("revoked".equals(status) ? 1 : 0)
+                  + " unregistered="
+                  + ("unregistered".equals(status) ? 1 : 0));
+      }
+      if (e instanceof AuthClient.RegistrationRejected) {
+        AuthClient.RegistrationRejected rejected = (AuthClient.RegistrationRejected) e;
+        attempt.registrationCode = rejected.code;
+        attempt.manual = RegistrationIssue.manual(attempt.registrationCode);
+        attempt.failureDetail = RegistrationIssue.description(attempt.registrationCode, rejected.proof);
+
+      } else if (attempt.denied) {
+        attempt.manual = "revoked".equals(state.registrationState) || "unknown".equals(state.registrationState);
+        attempt.failureDetail = "pending".equals(state.registrationState)
+            ? "设备已注册，等待管理员批准；每 15 秒检查授权。"
+            : "expired".equals(state.registrationState)
+                ? "授权已到期，请管理员续期。"
+                : "revoked".equals(state.registrationState)
+                    ? "授权已撤销，请联系管理员；不会自动重注册。"
+                    : "unregistered".equals(state.registrationState)
+                        ? "尚未注册，等待注册冷却后重试。"
+                        : "unknown".equals(state.registrationState)
+                            ? "授权未确认或服务端版本不兼容，请检查服务端后重试。"
+                            : "正在重新核对服务端授权状态。";
+      } else if (e instanceof AuthClient.ServerIdentityMismatch) {
+        attempt.manual = true;
+        attempt.failureDetail = "节点身份标识与服务端不一致，请断开后重新导入服务端最新节点链接。不要关闭身份检查。";
+      } else if ("auth_protocol_mismatch".equals(e.getMessage())) {
+        attempt.manual = true;
+        attempt.failureDetail = "服务端认证协议不兼容，请更新服务端；不会自动注册。";
+      } else if ("auth_proof_rejected".equals(e.getMessage())) {
+        attempt.manual = true;
+        attempt.failureDetail = "双签认证验证被拒绝，请管理员核查服务端身份与授权后重试。";
+      } else if ("device_keys".equals(attempt.stage)) {
+        attempt.manual = true;
+        attempt.failureDetail = "本地双签身份读取或校验失败，请检查身份自检；不会清除已有密钥。";
+      } else if (attempt.dnsFailed) {
+        attempt.failureDetail = systemNodeDns ? "加密及系统节点解析失败 · 保持阻断" : "节点加密解析失败 · 保持阻断";
+      } else if (e instanceof LocalSocks.RelayDenied) {
+        attempt.failureDetail = "服务端能力检查 · " + e.getMessage();
+      } else if ("native_stop_unconfirmed".equals(e.getMessage()))
+        attempt.failureDetail = "Hev 停止状态未确认 · 请主动断开后重启";
+      else if ("network_changed".equals(e.getMessage()))
+        attempt.failureDetail = "网络已变化 · 重新建立连接";
+      else if ("authorization_expiry_missing".equals(e.getMessage()))
+        attempt.failureDetail = "服务端授权有效期缺失或无效";
+      else if ("hev_start_failed".equals(e.getMessage())
+          || "hev_early_exit".equals(e.getMessage()))
+        attempt.failureDetail = "Hev 启动失败或过早退出";
+      else {
+        String kind = Diagnostics.kind(e);
+        if ("connect_refused".equals(kind))
+          attempt.failureDetail = "节点拒绝连接 · 检查服务端监听";
+        else if ("network_unreachable".equals(kind))
+          attempt.failureDetail = "节点网络不可达 · 检查网络";
+        else if ("tls_hybrid_policy_failed".equals(kind))
+          attempt.failureDetail = "强制混合密钥协商不可用 · 保持安全阻断";
+        else if ("tls_handshake_failed".equals(kind) || "tls_failed".equals(kind))
+          attempt.failureDetail = "TLS 握手失败 · 检查双端安全配置";
+        else
+          attempt.failureDetail = stageLabel(attempt.stage) + " · " + kind;
+      }
+      Diagnostics.failure(TAG, attempt.stage, e, SystemClock.elapsedRealtime() - attempt.begin);
+    }
+
+    private void cleanupAttempt(RetryState state, Attempt attempt) {
+      healthPhase("transport_cleanup", 45000);
+      Thread.interrupted();
+      // Close direct and relay sockets before native shutdown; retain TUN ownership.
+      if (connected == Session.this)
+        connected = null;
+      testFactory = null;
+      LocalSocks old = socks;
+      traffic.stats.authorizationDeadline = Long.MIN_VALUE;
+      if (attempt.nodeDnsOwner != null)
+        attempt.nodeDnsOwner.closeDns();
+      if (attempt.businessDnsOwner != null)
+        attempt.businessDnsOwner.closeDns();
+      synchronized (protectedSockets) {
+        networkEpoch.incrementAndGet();
+      }
+      closeTransports();
+      closeProtectedSockets();
+      synchronized (Session.this) {
+        socks = null;
+        traffic.stats.connectedAt = traffic.stats.quotaAt = 0;
+        traffic.stats.resetRemote();
+        traffic.stats.stopSampling();
+        traffic.stats.egress = "阻断 / 待恢复";
+      }
+      carriers = null;
+      if (attempt.startAttempted && attempt.bridge != null) {
+        try {
+          if (!attempt.bridge.stop() || attempt.bridge.running())
+            state.nativeUnsafe = true;
+        } catch (Exception e) {
+          state.nativeUnsafe = true;
+          Diagnostics.failure(TAG, "hev_stop", e, -1);
+        } catch (LinkageError e) {
+          state.nativeUnsafe = true;
+          Diagnostics.failure(TAG, "hev_stop", e, -1);
+        }
+      }
+      if (old != null)
+        try {
+          old.awaitStopped();
+        } catch (RuntimeException e) {
+          Diagnostics.exception(TAG, "socks_await", e);
+        }
+      if (health != null)
+        try {
+          int tracked;
+          synchronized (protectedSockets) {
+            tracked = protectedSockets.size() + protectedDatagrams.size();
+          }
+          health.cleanup(old, state.nativeUnsafe, tracked);
+        } catch (RuntimeException e) {
+          Diagnostics.failure("health", "cleanup_sample", e, -1);
+        }
+      try {
+        traffic.checkpoint();
+      } catch (RuntimeException e) {
+        Diagnostics.exception(TAG, "traffic_checkpoint", e);
+      }
+      traffic.stats.resetRemote();
+      traffic.stats.stopSampling();
+      traffic.stats.egress = "阻断 / 待恢复";
+      traffic.stats.healthAssociations = -1;
+      traffic.stats.healthQueueBytes = -1;
+      traffic.stats.healthQueuePeak = -1;
+      traffic.stats.authorizationDeadline = Long.MIN_VALUE;
+      if (attempt.config != null && !attempt.config.delete())
+        Diagnostics.event(TAG, "config_delete", "failed", -1);
     }
   }
 }
