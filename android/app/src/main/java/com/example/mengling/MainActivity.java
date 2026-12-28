@@ -153,7 +153,7 @@ public final class MainActivity extends Activity {
     prefs = getSharedPreferences("ml_ui_nodes", MODE_PRIVATE);
     dnsHost = prefs.getString("diag_dns_host_v20", "");
     dnsPort = prefs.getInt("diag_dns_port_v20", 443);
-    routeRules = Routing.effectiveRules(prefs.getString("diag_route_rules_v20", Routing.DEFAULT_RULES));
+    routeRules = Routing.savedRules(prefs);
     if (!prefs.getBoolean("appearance_v6", false)) {
       prefs.edit().putInt("theme", 0).putBoolean("appearance_v6", true).apply();
     }
@@ -1601,7 +1601,7 @@ public final class MainActivity extends Activity {
       value.setMinLines(4);
       value.setGravity(Gravity.TOP | Gravity.START);
       value.setHint("block geoip:private\nblock geosite:category-ads-all\nserver all");
-      presetButton(box, "预设 · 中国 IP 直连", value, Routing.DEFAULT_RULES);
+      presetButton(box, "预设 · 中国 IP 直连，Google 优先中转", value, Routing.DEFAULT_RULES);
       presetButton(box, "预设 · 全局转发", value, "server all");
       presetButton(box, "预设 · 拦截私网", value, "block geoip-cn:private\nserver all");
       presetButton(
@@ -1720,7 +1720,7 @@ public final class MainActivity extends Activity {
                         .putInt("domainStrategy", strategy.getSelectedItemPosition())
                         .putInt(MengVpnService.EGRESS_MODE, egress.getSelectedItemPosition())
                         .apply();
-                    prefs.edit().putString("diag_route_rules_v20", text).apply();
+                    prefs.edit().putString(Routing.RULES_KEY, text).apply();
                     d.dismiss();
                     Toast.makeText(MainActivity.this, "已保存，重连生效", Toast.LENGTH_SHORT).show();
                   } catch (Exception bad) {
@@ -3077,8 +3077,7 @@ public final class MainActivity extends Activity {
           if (cancelled || isInterrupted())
             throw new InterruptedException();
           SharedPreferences vp = getSharedPreferences(MengVpnService.PREFS, 0);
-          String rules = Routing.effectiveRules(
-              prefs.getString("diag_route_rules_v20", Routing.DEFAULT_RULES));
+          String rules = Routing.savedRules(prefs);
           lane = new LocalSocks(cold, origin, rules, VpnSettings.read(vp));
           lane.configureRemoteDns(
               vp.getString(DnsProfile.REMOTE, DnsProfile.DEFAULT_REMOTE), false);

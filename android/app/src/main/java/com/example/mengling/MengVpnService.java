@@ -296,9 +296,7 @@ public final class MengVpnService extends VpnService {
       okhttp3.HttpUrl endpoint = okhttp3.HttpUrl.parse(origin);
       if (endpoint == null || !"https".equals(endpoint.scheme()))
         throw new IOException("node_endpoint");
-      String rules = Routing.effectiveRules(
-          getSharedPreferences("ml_ui_nodes", MODE_PRIVATE)
-              .getString("diag_route_rules_v20", Routing.DEFAULT_RULES));
+      String rules = Routing.savedRules(getSharedPreferences("ml_ui_nodes", MODE_PRIVATE));
       android.content.SharedPreferences vp = getSharedPreferences(PREFS, MODE_PRIVATE);
       String customHosts = vp.getString(DnsProfile.HOSTS, "");
       DnsProfile dnsProfile = new DnsProfile(vp.getString(DnsProfile.LOCAL, DnsProfile.DEFAULT_LOCAL), customHosts);
@@ -929,6 +927,9 @@ public final class MengVpnService extends VpnService {
       }
       // With IPv6 disabled, never call allowFamily/allowBypass; Android blocks that family.
       b.setUnderlyingNetworks(underlying == null ? new Network[0] : new Network[]{underlying});
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        b.setMetered(false);
+      }
       ParcelFileDescriptor fd = b.establish();
       if (fd == null)
         throw new IOException("tun_null");

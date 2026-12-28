@@ -224,7 +224,28 @@ final class Routing {
     }
   }
 
-  static final String DEFAULT_RULES = "block geoip-cn:private\ndirect geoip-cn:cn\nserver all";
+  private static final String LEGACY_DEFAULT =
+      "block geoip-cn:private\ndirect geoip-cn:cn\nserver all";
+  static final String DEFAULT_RULES =
+      "block geoip-cn:private\n"
+          + "server domain:google.com\n"
+          + "server domain:googleapis.com\n"
+          + "server domain:googleusercontent.com\n"
+          + "server domain:gvt1.com\n"
+          + "server domain:gvt2.com\n"
+          + "server domain:gstatic.com\n"
+          + "server domain:ggpht.com\n"
+          + "direct geoip-cn:cn\n"
+          + "server all";
+
+  static final String RULES_KEY = "diag_route_rules_v21";
+
+  static String savedRules(android.content.SharedPreferences prefs) {
+    String current = prefs.getString(RULES_KEY, null);
+    if (current != null) return effectiveRules(current);
+    String previous = prefs.getString("diag_route_rules_v20", null);
+    return LEGACY_DEFAULT.equals(previous) ? DEFAULT_RULES : effectiveRules(previous);
+  }
 
   static String effectiveRules(String rules) {
     return rules == null || rules.trim().isEmpty() ? DEFAULT_RULES : rules;
@@ -269,7 +290,7 @@ final class Routing {
   }
 
   private static final class Rule {
-    String action, target, protocol;
+    String action, target, protocol, domainName, domainSuffix;
     int port = -1, prefix = -1;
     byte[] network;
     GeoData.Group geo;
@@ -287,8 +308,8 @@ final class Routing {
       }
       if (target.equals("all")) return true;
       if (target.startsWith("full:")) return host.equals(target.substring(5));
-      if (target.startsWith("domain:"))
-        return host.equals(target.substring(7)) || host.endsWith("." + target.substring(7));
+      if (domainSuffix != null)
+        return host.equals(domainName) || host.endsWith(domainSuffix);
       return host.equals(target) || (!literal(target) && host.endsWith("." + target));
     }
   }
@@ -304,20 +325,12 @@ final class Routing {
       domestic = d;
     }
 
-    // Only the stock IP-only profile gets an offline positive domain hint. Custom
-    // rules retain first-match semantics; unmatched names remain remote.
     String[] domainDecision(String host, int port) throws Exception {
       return domainDecision(host, port, port == 53 ? "DNS" : "");
     }
 
     String[] domainDecision(String host, int port, String protocol) throws Exception {
-      String[] d = decision(host, port, protocol);
-      if (domestic != null
-          && !literal(host)
-          && "server".equals(d[0])
-          && domestic.matches(host.toLowerCase(Locale.ROOT), false))
-        return new String[] {"direct", "境内域名库 · 本地解析"};
-      return d;
+      return decision(host, port, protocol, domestic);
     }
 
     // 仅跳过默认 GeoSite 直连提示。显式直连、拦截和 WebRTC 保护不允许降为测试中转。
@@ -379,6 +392,11 @@ final class Routing {
     }
 
     String[] decision(String host, int port, String protocol) throws Exception {
+      return decision(host, port, protocol, null);
+    }
+
+    private String[] decision(String host, int port, String protocol, GeoData.Group hints)
+        throws Exception {
       if ((!valid(host) && !(port == 53 && validDnsName(host))) || port < 1 || port > 65535)
         throw new IllegalArgumentException("route_target");
       host = host.toLowerCase(Locale.ROOT);
@@ -388,8 +406,11 @@ final class Routing {
       for (Rule r : rules) {
         i++;
         if (r.protocol != null && !r.protocol.equalsIgnoreCase(protocol)) continue;
-        if (r.matches(host, port, literal))
-          return new String[] {r.action, "规则 " + i + " · " + r.target};
+        if (!r.matches(host, port, literal)) continue;
+        // 境内域名提示只用于默认规则的兜底项，不能覆盖显式中转。
+        if (hints != null && !literal && r.target.equals("all") && hints.matches(host, false))
+          return new String[] {"direct", "境内域名库 · 本地解析"};
+        return new String[] {r.action, "规则 " + i + " · " + r.target};
       }
       return new String[] {"server", "默认规则"};
     }
@@ -447,6 +468,10 @@ final class Routing {
                 ? target.substring(5)
                 : target.startsWith("domain:") ? target.substring(7) : target;
         if (!valid(h)) throw new IllegalArgumentException("route_host");
+        if (target.startsWith("domain:")) {
+          r.domainName = h;
+          r.domainSuffix = "." + h;
+        }
         if (literal(h) && target.equals(h)) {
           r.network = InetAddress.getByName(h).getAddress();
           r.prefix = r.network.length * 8;
