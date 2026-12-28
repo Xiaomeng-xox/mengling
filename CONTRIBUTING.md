@@ -4,6 +4,7 @@
 
 ## 讨论与反馈
 
+- [General](https://github.com/Xiaomeng-xox/mengling/discussions/categories/general) 用于交流经验，[Q&A](https://github.com/Xiaomeng-xox/mengling/discussions/categories/q-a) 用于提问，[Ideas](https://github.com/Xiaomeng-xox/mengling/discussions/categories/ideas) 用于讨论新想法。可复现的问题请提交 Issue。
 - 设计建议请说明使用场景、预期行为和兼容性影响。协议相关问题请注明[草案版本和章节](docs/protocol/v3-draft-02.md)。
 - 报告故障请提供客户端及服务端版本、运行环境、最小复现步骤、预期和实际结果。日志请先脱敏。
 - 安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。请勿公开真实节点配置、凭据、密钥、设备标识或用户数据。
