@@ -509,6 +509,10 @@ final class Routing {
   }
 
   // 规则文本未变化时复用上次编译结果。
+  static synchronized void resetCache() {
+    cached = null;
+  }
+
   static synchronized Compiled compile(String text) throws Exception {
     Compiled c = cached;
     if (c != null && c.text.equals(text)) return c;

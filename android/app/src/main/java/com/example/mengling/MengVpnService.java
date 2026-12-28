@@ -1002,6 +1002,8 @@ public final class MengVpnService extends VpnService {
         return "双签认证";
       if ("carrier_start".equals(stage))
         return "H2 载体";
+      if ("local_socks".equals(stage)) return "本地转发初始化";
+      if ("route_preflight".equals(stage)) return "路由数据库检查";
       if ("relay_status".equals(stage))
         return "服务端能力检查";
       if (stage.startsWith("hev") || "native_load".equals(stage))
@@ -1254,6 +1256,10 @@ public final class MengVpnService extends VpnService {
         RetryState state, Attempt attempt) throws Exception {
       if (state.nativeUnsafe)
         throw new IOException("native_stop_unconfirmed");
+      attempt.stage = "route_preflight";
+      healthPhase("route_preflight", 60000);
+      GeoDownload.check(MengVpnService.this, rules);
+      if (cancelled) return false;
       attempt.stage = "physical_network";
       healthPhase("physical_network", 60000);
       publishStatus("正在检查底层网络", "选择 Wi-Fi / 蜂窝网络");
@@ -1386,8 +1392,8 @@ public final class MengVpnService extends VpnService {
         return false;
       if (epoch != networkEpoch.get())
         throw new IOException("network_changed");
-      attempt.stage = "relay_status";
-      startLocalSocks(epoch, transportSockets, directDnsSockets, directTcpSockets, localV6);
+      attempt.stage = "local_socks";
+      startLocalSocks(attempt, epoch, transportSockets, directDnsSockets, directTcpSockets, localV6);
       attempt.stage = "native_load";
       healthPhase("native_load", 60000);
       publishStatus("正在启动 Hev", "建立本地数据通道");
@@ -1458,11 +1464,10 @@ public final class MengVpnService extends VpnService {
       return true;
     }
 
-    private void startLocalSocks(final long epoch, final OutsideVpn transportSockets,
+    private void startLocalSocks(Attempt attempt, final long epoch, final OutsideVpn transportSockets,
         final OutsideVpn directDnsSockets, final OutsideVpn directTcpSockets,
         boolean localV6) throws Exception {
-      healthPhase("relay_status", 60000);
-      publishStatus("正在检查服务端能力", "核对 DNS、授权及转发能力");
+      healthPhase("local_socks", 60000);
       final LocalDnsGate localDns = new LocalDnsGate(dnsProfile);
       socks = new LocalSocks(
           carriers.control,
@@ -1548,6 +1553,9 @@ public final class MengVpnService extends VpnService {
       socks.networkFeatures(localV6, systemBusinessDns);
       socks.configureDirectAudit(auditDirect);
       socks.configureRemoteDns(remoteSpec, compareDns);
+      attempt.stage = "relay_status";
+      healthPhase("relay_status", 60000);
+      publishStatus("正在检查服务端能力", "核对 DNS、授权及转发能力");
       socks.status();
       socks.start();
     }
@@ -1703,6 +1711,15 @@ public final class MengVpnService extends VpnService {
     }
 
     private void handleFailure(RetryState state, Attempt attempt, Exception e) {
+      if ("route_preflight".equals(attempt.stage)) {
+        attempt.manual = true;
+        attempt.failureDetail = e instanceof IOException
+            ? "路由数据库缺失或损坏，已暂停重连。请手动断开后重新连接以下载修复。"
+            : "路由规则无效，已暂停重连。请检查路由设置后重新连接。";
+        Diagnostics.event(TAG, attempt.stage,
+            e instanceof IOException ? "geo_unavailable" : "invalid_rules", -1);
+        return;
+      }
       attempt.denied = e instanceof AuthClient.AuthDenied;
       attempt.dnsFailed = "node_dns".equals(attempt.stage);
       if (!attempt.denied

@@ -1,26 +1,12 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# 保留崩溃定位所需的行号及运行时类型信息，使用 R8 默认命名。
+-keepattributes SourceFile,LineNumberTable,Signature,InnerClasses,EnclosingMethod,*Annotation*
+-renamesourcefileattribute SourceFile
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
-
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
-# Hev JNI contract; app ID is independent of this binding.
+# Android 入口及由本地库按名称查找的 Java 接口。
+-keep class com.example.mengling.MainActivity { public <init>(); }
+-keep class com.example.mengling.MengVpnService { public <init>(); }
 -keep class hev.htproxy.TProxyService { *; }
-
 -keep class com.example.mengling.H3Lane { *; }
-
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}

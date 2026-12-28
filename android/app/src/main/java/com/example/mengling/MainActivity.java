@@ -675,7 +675,7 @@ public final class MainActivity extends Activity {
     }
     dialogBuilder()
         .setTitle("连接需要处理")
-        .setMessage(MengVpnService.detail() + "\n\n当前流量已安全阻断。修正服务端问题后重试，无需断开 VPN 或删除本机身份。")
+        .setMessage(MengVpnService.detail() + "\n\n当前流量已安全阻断。修正问题后重试，无需断开 VPN 或删除本机身份。")
         .setPositiveButton(
             "重试",
             new android.content.DialogInterface.OnClickListener() {
@@ -3655,6 +3655,83 @@ public final class MainActivity extends Activity {
       Toast.makeText(this, "节点解析配置无效", Toast.LENGTH_SHORT).show();
       return;
     }
+    prepareRoutes(node, origin, authId, false);
+  }
+
+  private Thread routeWorker;
+
+  private void prepareRoutes(final Node node, final String origin, final String authId,
+      final boolean download) {
+    if (routeWorker != null || !foreground || disposed || !nodes.contains(node)
+        || !node.id.equals(selected) || permissionPending || MengVpnService.running()) return;
+    final String rules = Routing.savedRules(prefs);
+    final android.content.Context app = getApplicationContext();
+    final MengDialog progress = download ? dialogBuilder().setTitle("正在下载路由数据库")
+        .setMessage("下载后会校验文件并生成索引，请稍候。")
+        .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface dialog, int which) {
+            if (routeWorker != null) routeWorker.interrupt();
+            routeWorker = null;
+          }
+        }).create() : null;
+    if (progress != null) {
+      progress.setCancelable(false);
+      progress.show();
+    }
+    routeWorker = new Thread(new Runnable() {
+      public void run() {
+        final Thread owner = Thread.currentThread();
+        Exception failure = null;
+        try {
+          if (download) GeoDownload.install(app, rules);
+          else GeoDownload.check(app, rules);
+        } catch (Exception error) {
+          failure = error;
+          Diagnostics.event("vpn", "route_preflight",
+              download ? "download_failed" : error instanceof java.io.IOException
+                  ? "geo_unavailable" : "invalid_rules", -1);
+        }
+        final Exception result = failure;
+        runOnUiThread(new Runnable() {
+          public void run() {
+            if (routeWorker != owner) return;
+            routeWorker = null;
+            if (disposed || isFinishing() || isDestroyed()) return;
+            if (progress != null) progress.dismiss();
+            if (!foreground || !nodes.contains(node) || !node.id.equals(selected)
+                || permissionPending || MengVpnService.running()
+                || !rules.equals(Routing.savedRules(prefs))) return;
+            if (result == null) {
+              continueVpn(node, origin, authId);
+            } else if (!download && result instanceof java.io.IOException) {
+              confirmGeoDownload(node, origin, authId);
+            } else {
+              dialogBuilder().setTitle(download ? "路由数据库修复失败" : "路由规则无效")
+                  .setMessage(download
+                      ? "请检查网络、存储空间和规则组。文件须通过校验才能启用。未启动 VPN，可稍后手动重试。"
+                      : "请检查路由设置中的规则和分组，修正后再连接。")
+                  .setPositiveButton("知道了", null).show();
+            }
+          }
+        });
+      }
+    }, "ml-route-check");
+    routeWorker.start();
+  }
+
+  private void confirmGeoDownload(final Node node, final String origin, final String authId) {
+    dialogBuilder().setTitle("路由数据库缺失或损坏")
+        .setMessage("是否在启动 VPN 前通过当前网络从 GitHub 下载 Loyalsoldier 的 GeoIP 和 GeoSite？"
+            + "约 30 MB，可能使用移动流量。上游规则可能与内置版本不同。校验通过后将继续连接。")
+        .setNegativeButton("取消", null)
+        .setPositiveButton("下载并连接", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface dialog, int which) {
+            prepareRoutes(node, origin, authId, true);
+          }
+        }).show();
+  }
+
+  private void continueVpn(Node node, String origin, String authId) {
     pendingVpnNode = node.id;
     pendingVpnOrigin = origin;
     pendingVpnAuthId = authId;
@@ -3974,6 +4051,8 @@ public final class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     disposed = true;
+    if (routeWorker != null) routeWorker.interrupt();
+    routeWorker = null;
     vpnUiHandler.removeCallbacksAndMessages(null);
     channelRefresh = null;
     if (nodePage != null)

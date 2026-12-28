@@ -18,6 +18,14 @@ final class GeoData {
     if (source == null) source = s;
   }
 
+  static synchronized Source replace(Source next) {
+    Source previous = source;
+    source = next;
+    index = null;
+    domestic = null;
+    return previous;
+  }
+
   private static final class Entry {
     final String file;
     final int offset, length, count, regex;
@@ -83,7 +91,7 @@ final class GeoData {
     return e;
   }
 
-  private static final class Proto {
+  static final class Proto {
     final byte[] b;
     int p;
     final int end;
@@ -272,7 +280,7 @@ final class GeoData {
     }
   }
 
-  static Group load(String name) throws IOException {
+  static synchronized Group load(String name) throws IOException {
     return load(name, false);
   }
 

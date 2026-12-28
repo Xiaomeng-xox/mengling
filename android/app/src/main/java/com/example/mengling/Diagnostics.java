@@ -446,6 +446,7 @@ final class Diagnostics {
         || stage.contains("network_change")
         || stage.equals("network_callback")
         || stage.equals("physical_network")
+        || stage.equals("route_preflight")
         || stage.equals("hybrid_policy")
         || stage.equals("registration_state")
         || outcome.equals("rejected")
