@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# 本机管理入口，调用配置工具和 systemd 管理所选节点。
+set -u
+umask 077
+bin=${ML_BIN:-/usr/local/bin/mengling-server}
+root=${ML_CONFIG_DIR:-/etc/mengling}
+config=${ML_CONFIG:-$root/config.toml}
+unit=${ML_UNIT:-mengling.service}
+helper=${ML_HELPER:-$(dirname "$(readlink -f "$0")")/ml-config.py}
+[[ $unit =~ ^mengling(@[A-Za-z0-9_-]+)?\.service$ ]] || exit 2
+check() { "$bin" "$config" check-config; }
+confirm() { local answer; IFS= read -r -p "$1 [yes]: " answer && [[ $answer == yes ]]; }
+admin() {
+  check || return 1
+  if [[ $root == /etc/mengling && $EUID == 0 ]] && id mengling >/dev/null 2>&1; then
+    (cd /var/lib/mengling && runuser -u mengling -- "$bin" "$config" "$@")
+  else
+    "$bin" "$config" "$@"
+  fi
+}
+# 网站检查只读配置。失败时保留当前服务，不自动安装软件或改写站点。
+check_website() {
+  "$bin" "$config" check-website && return 0
+  if command -v nginx >/dev/null 2>&1; then
+    echo '检测到 Nginx，请核对站点监听地址、公开路径及验证文件。'
+  else
+    echo '未在 PATH 中找到 Nginx。也可以使用符合要求的其他本机静态站。'
+  fi
+  return 1
+}
+before_start() {
+  check || return 1
+  check_website || confirm '网页回落可能不可用，仍按当前配置继续？'
+}
+
+valid_config() {
+    [[ -f "$1" && ! -L "$1" ]]
+}
+
+remember_node() {
+    local tmp
+    tmp=$(mktemp "$root/.selected.XXXXXX") || return 1
+    printf '%s\n' "$unit" > "$tmp"
+    chmod 600 "$tmp"
+    mv -fT -- "$tmp" "$root/.selected-node"
+}
+
+use_node() {
+    local name="$1" next_config next_unit
+    if [[ -z "$name" ]]; then
+        next_config="$root/config.toml"
+        next_unit=mengling.service
+    elif [[ "$name" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        next_config="$root/nodes/$name.toml"
+        next_unit="mengling@$name.service"
+    else
+        echo '无效节点名称'
+        return 1
+    fi
+
+    if ! valid_config "$next_config"; then
+        echo '节点配置不存在或不安全'
+        return 1
+    fi
+
+    config="$next_config"
+    unit="$next_unit"
+    remember_node || echo '警告：无法保存节点选择'
+}
+
+select_node() {
+    local target
+    target=$(python3 "$helper" select "$root" "$unit" 3>&1 >&2) || return
+    if [[ $target == mengling.service ]]; then
+        use_node ''
+    elif [[ $target =~ ^mengling@([A-Za-z0-9_-]+)\.service$ ]]; then
+        use_node "${BASH_REMATCH[1]}"
+    fi
+}
+
+restore_node() {
+    local saved name f
+    local -a nodes=()
+
+    if [[ -n ${ML_CONFIG:-} || -n ${ML_UNIT:-} ]]; then
+        return
+    fi
+
+    if valid_config "$root/.selected-node"; then
+        read -r saved < "$root/.selected-node" || saved=''
+        if [[ "$saved" == mengling.service ]]; then
+            use_node '' >/dev/null && return
+        elif [[ "$saved" =~ ^mengling@([A-Za-z0-9_-]+)\.service$ ]]; then
+            name="${BASH_REMATCH[1]}"
+            use_node "$name" >/dev/null && return
+        fi
+    fi
+
+    valid_config "$root/config.toml" && nodes+=("")
+    for f in "$root"/nodes/*.toml; do
+        valid_config "$f" || continue
+        nodes+=("$(basename "$f" .toml)")
+    done
+
+    if [[ ${#nodes[@]} -eq 1 ]]; then
+        use_node "${nodes[0]}"
+    elif [[ ${#nodes[@]} -gt 1 ]]; then
+        use_node "${nodes[0]}"
+    else
+        return 0
+    fi
+}
+
+restore_node
+
+while true; do
+  python3 "$helper" dashboard "$root" "$unit"
+  IFS= read -r -p '选择 > ' choice || exit 0
+  case "${choice,,}" in
+    e) choice=29 ;;
+    f) choice=28 ;;
+    a|b|c|d|g|h|i)
+      valid_config "$config" || continue
+      choice=$(python3 "$helper" "${choice,,}" "$root" "$unit" 3>&1 >&2) || continue ;;
+  esac
+  if [[ $choice == m || $choice == M ]]; then
+      valid_config "$config" || continue
+      choice=$(python3 "$helper" menu "$root" "$unit" 3>&1 >&2) || continue
+  fi
+  [[ -n $choice ]] || continue
+  case "$choice" in
+    1|2|18|23|24|27|29|0) ;;
+    *)
+      if ! valid_config "$config"; then
+        echo '当前节点不存在，请先选择或创建节点。'
+        continue
+      fi
+      ;;
+  esac
+  case $choice in
+    1) select_node ;;
+    2)
+        if node=$(ML_RESULT_FD=3 python3 "$helper" create "$root" "$bin" 3>&1 >&2); then
+            if [[ -n $node ]] && use_node "$node"; then
+                echo "已选中 $node，正在检查并启动。"
+                if before_start && systemctl start "$unit" && systemctl is-active --quiet "$unit"; then
+                    echo '节点已启动。输入 20 查看导出节点链接，输入 30 设置开机自启。'
+                else
+                    echo '未启动或启动失败，配置已保留。输入 4 检查配置，17 查看日志。'
+                fi
+            else
+                echo '未能选中新节点，请输入 1 手动切换。'
+            fi
+        fi
+        ;;
+    32) python3 "$helper" dns "$config" "$bin" ;;
+    31) python3 "$helper" firewall "$config" "$bin" ;;
+    3) python3 "$helper" edit "$config" "$bin" ;;
+    4) check && check_website ;;
+    5) systemctl --no-pager status "$unit" ;;
+    6) before_start && systemctl start "$unit" ;;
+    7) confirm "确认停止 $unit" && systemctl stop "$unit" ;;
+    8) confirm "确认重启 $unit（将断开连接）" && before_start && systemctl restart "$unit" ;;
+    9) admin list ;;
+    10) read -r -p '设备 ID: ' id && read -r -p '授权时长（如 24h、30d 或 permanent）: ' ttl && confirm "确认授权 $id ($ttl)" && admin approve "$id" "$ttl" ;;
+    11) read -r -p '设备 ID: ' id && confirm "确认撤销 $id" && admin revoke "$id" ;;
+    12) admin registration status ;;
+    13) confirm '开放注册申请（仍需手动授权）' && admin registration open ;;
+    14) confirm '关闭注册申请' && admin registration close ;;
+    15) admin auth-id ;;
+    16) python3 "$helper" rollback "$config" "$bin" ;;
+    17) journalctl -u "$unit" -n 100 --no-pager ;;
+    18) printf '%s\n' '原生梦灵入站 / TCP UDP 直出；TLS 1.3；严格双签不变。' '可编辑：ats_enabled, ppl_enabled, routing.dns_enabled, h2, h3_enabled, routing, relay_udp_enabled, relay_ipv6_enabled, relay_capacity, udp_limits。' 'ARM 与连接池自动管理。22 配置服务端路由解析的 DoH ECH；节点入站不支持 ECH。监控默认关闭，需通过菜单 21 单独授权。' ;;
+    19) python3 "$helper" marker "$config" "$bin" ;;
+    20) confirm '仅在私密终端展示导出节点链接' && admin node-url ;;
+    21) python3 "$helper" monitor "$config" "$bin" && before_start && confirm '确认重启以应用当前配置（将断开连接）' && systemctl restart "$unit" ;;
+    22) python3 "$helper" ech "$config" "$bin" ;;
+    23) python3 "$(dirname "$helper")/ml-network.py" ;;
+    24) echo 'MengLing 1.0 发布候选 · 项目许可证待确认'
+        notices="$(dirname "$helper")/NOTICE.txt"
+        [[ -r $notices ]] || notices=/usr/local/share/mengling/NOTICE.txt
+        if command -v less >/dev/null && [[ -t 1 ]]; then less "$notices"; else cat "$notices"; fi ;;
+    25)
+        node=default
+        if [[ $unit == *@* ]]; then
+            node=${unit#*@}
+            node=${node%.service}
+        fi
+
+        logfiles() {
+            runuser -u mengling -- python3 -I - "$node" "$1" <<'LOG'
+import os,sys,stat
+
+node,op=sys.argv[1:]
+
+try:
+    d=os.open(
+        '/var/log/mengling/'+node,
+        os.O_DIRECTORY|os.O_NOFOLLOW
+    )
+except FileNotFoundError:
+    print('暂无文件日志',file=sys.stderr)
+    sys.exit(1)
+
+size=count=0
+
+for n in (3,2,1,0):
+    if op=='3' and not n:
+        continue
+
+    name=f'critical.{n}.log' if n else 'critical.log'
+
+    mode=(
+        os.O_WRONLY
+        if op=='4' and not n
+        else os.O_RDONLY
+    )
+
+    try:
+        fd=os.open(
+            name,
+            mode|os.O_NOFOLLOW|os.O_NONBLOCK,
+            dir_fd=d
+        )
+    except FileNotFoundError:
+        continue
+
+    try:
+        st=os.fstat(fd)
+
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink!=1
+            or st.st_uid!=os.geteuid()
+        ):
+            sys.exit('文件异常，停止处理')
+
+        size+=st.st_size
+        count+=1
+
+        if op in ('3','4'):
+            if n:
+                os.unlink(name,dir_fd=d)
+            else:
+                os.ftruncate(fd,0)
+
+        elif op=='5':
+            sys.stdout.buffer.write(
+                ('\n=== '+name+' ===\n').encode()
+            )
+            sys.stdout.buffer.write(
+                os.read(fd,st.st_size)
+            )
+    finally:
+        os.close(fd)
+
+if op=='5':
+    if not count:
+        sys.exit('暂无文件日志')
+else:
+    amount=(
+        f'{size/1048576:.2f} MiB'
+        if size>=1048576
+        else f'{size/1024:.2f} KiB'
+    )
+    print(
+        '文件占用：' if op=='info' else '已清理：',
+        count,'个文件',amount
+    )
+LOG
+        }
+
+        echo
+        echo "日志管理 | $node"
+        echo "----------------------------"
+
+        logfiles info
+
+        echo "----------------------------"
+        echo '1 最近系统日志'
+        echo '2 实时系统日志'
+        echo '3 删除历史文件'
+        echo '4 清空全部文件日志'
+        echo '5 导出文件日志'
+        echo '0 返回'
+        echo "----------------------------"
+        echo '支持在线清理，无需停止节点'
+        echo '仅操作当前节点，保留系统日志'
+
+        read -r -p '选择 > ' op || continue
+
+        case "$op" in
+          1)
+            journalctl -u "$unit" -n 100 --no-pager
+            ;;
+          2)
+            echo '按 Ctrl+C 结束跟踪'
+            (trap - INT; exec journalctl -u "$unit" -n 20 -f)
+            ;;
+          3|4)
+            what=历史
+            [[ $op == 4 ]] && what=当前和历史
+
+            if confirm "永久清理 $node 的${what}文件日志？"; then
+                logfiles "$op" || echo '未完成，请检查文件状态'
+            else
+                echo '已取消清理'
+            fi
+            ;;
+          5)
+            out=$(mktemp "/root/ML-${node}-XXXXXX.log") || continue
+
+            if logfiles 5 >"$out"; then
+                echo "已导出 $out"
+            else
+                rm -f -- "$out"
+            fi
+            ;;
+          *)
+            continue
+            ;;
+        esac
+        ;;
+    26) [[ -f $config && ! -L $config ]] && mkdir -p -m 700 "$config.history" && cp -- "$config" "$config.history/$(date -u +%Y%m%dT%H%M%S%NZ).toml" ;;
+    27) if [[ $EUID == 0 && $root == /etc/mengling ]] && confirm '卸载全部节点程序及面板，保留用户、配置、授权与日志。请先停止并禁用全部节点及回滚网络设置'; then
+          if [[ -e /etc/mengling/network-rollback.json ]] || ! systemctl list-units --state=active,activating,deactivating,reloading --no-legend 'mengling.service' 'mengling@*.service' > /dev/null || [[ -n $(systemctl list-units --state=active,activating,deactivating,reloading --no-legend 'mengling.service' 'mengling@*.service') ]];then
+            echo '检测到运行服务或未回滚网络设置，未卸载'
+          else
+            python3 "$helper" page-cleanup "$root" "$bin" || continue
+            if [[ -f /etc/systemd/system/ml-cert-sync.timer ]]; then
+                systemctl disable --now ml-cert-sync.timer || continue
+                systemctl stop ml-cert-sync.service || continue
+                rm -f /etc/systemd/system/ml-cert-sync.{timer,service}
+            fi
+            rm -f /etc/systemd/system/{mengling,mengling@}.service /usr/local/bin/{ML,ml,ml-config.py,ml-network.py,mengling-server} /usr/local/share/mengling/NOTICE.txt
+            systemctl daemon-reload; exit
+          fi
+        fi ;;
+    28) python3 "$helper" quota-menu "$config" "$bin" ;;
+    29) ML_CURRENT="$unit" python3 "$helper" cert "$root" "$bin" ;;
+    33)
+        if ML_CURRENT="$unit" python3 "$helper" remove "$root" "$bin"; then
+            config="$root/config.toml"
+            unit=mengling.service
+            restore_node
+        fi ;;
+    30)
+        systemctl is-enabled "$unit" || true
+        read -r -p '1 开启 / 2 关闭 / 0 返回: ' boot
+        case "$boot" in
+            1) systemctl enable "$unit" ;;
+            2) systemctl disable "$unit" ;;
+        esac
+        ;;
+    0) exit 0 ;;
+    *) echo '无效选择' ;;
+  esac
+  if [[ -t 0 && $choice != 1 ]]; then
+      read -r -p '回车返回菜单 ' _ || exit 0
+  fi
+done

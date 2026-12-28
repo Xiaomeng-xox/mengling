@@ -1,0 +1,10 @@
+<resources>
+    <color name="bg">#F6F3FB</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="ink">#292238</color>
+    <color name="accent">#7355B7</color>
+    <color name="soft">#EAE3F7</color>
+    <color name="muted">#756D84</color>
+    <color name="drawer_bg">#EEE8F8</color>
+    <color name="on_accent">#FFFFFF</color>
+</resources>

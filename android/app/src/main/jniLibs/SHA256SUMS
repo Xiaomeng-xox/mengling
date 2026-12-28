@@ -1,0 +1,6 @@
+1131f5b80dc3e85e90f8868077b70abfe1b9b7de6a10d3dc5c21392c48b6a703  arm64-v8a/libhev-socks5-tunnel.so
+5ea69fdc1961a6e3915ab15bc75c176cea3391d599417334762c3665a58f7b28  armeabi-v7a/libhev-socks5-tunnel.so
+309d4fa4b0bb7686d8edf82cfd50e400fbd9ccf3cb7b0ecf28d430d8182f0f31  x86/libhev-socks5-tunnel.so
+e1b2850a5e76bad81ce4260e98e5510af2198161e308269eeef1fa9142d2148d  x86_64/libhev-socks5-tunnel.so
+2648db77bc29d80e5d7abe5ef59478b7e8736cae177fbb353c93b41c0a25ebed  arm64-v8a/libquiche.so
+d523468d62d9b603cb3354294d70d4b2feabf2c3f1e43b0c96c9aabf32813708  arm64-v8a/libc++_shared.so

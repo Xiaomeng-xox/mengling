@@ -1,0 +1,40 @@
+<?xml version='1.0' encoding='utf-8'?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:id="@+id/appearance_page" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg" android:fillViewport="true">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:layout_marginBottom="20dp">
+            <Button android:layout_width="44dp" android:layout_height="48dp" android:id="@+id/appearance_back" android:text="‹ 返回" android:contentDescription="返回" />
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:text="外观与主题" android:textSize="21sp" android:textStyle="bold" android:paddingBottom="0dp" android:layout_weight="1" android:layout_marginStart="12dp" />
+        </LinearLayout>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Material 3" android:textStyle="bold" android:textColor="@color/ink" android:paddingTop="8dp" />
+        <RadioGroup android:id="@+id/appearance_style" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="8dp" android:layout_marginBottom="16dp" android:visibility="gone" >
+            <RadioButton android:id="@+id/style_0" android:layout_width="0dp" android:layout_height="64dp" android:text="极光" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/style_1" android:layout_width="0dp" android:layout_height="64dp" android:text="Lite 简洁" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+        </RadioGroup>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="深浅模式" android:textStyle="bold" android:textColor="@color/ink" android:paddingTop="8dp" />
+        <RadioGroup android:id="@+id/appearance_mode" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="8dp" android:layout_marginBottom="16dp">
+            <RadioButton android:id="@+id/mode_0" android:layout_width="0dp" android:layout_height="64dp" android:text="跟随系统" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/mode_1" android:layout_width="0dp" android:layout_height="64dp" android:text="浅色" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/mode_2" android:layout_width="0dp" android:layout_height="64dp" android:text="深色" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+        </RadioGroup>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="主题颜色" android:textStyle="bold" android:textColor="@color/ink" android:paddingTop="8dp" />
+        <RadioGroup android:id="@+id/appearance_accent" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="8dp" android:layout_marginBottom="16dp">
+            <RadioButton android:id="@+id/accent_0" android:layout_width="0dp" android:layout_height="64dp" android:text="紫色" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/accent_1" android:layout_width="0dp" android:layout_height="64dp" android:text="蓝色" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/accent_2" android:layout_width="0dp" android:layout_height="64dp" android:text="粉色" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/accent_3" android:layout_width="0dp" android:layout_height="64dp" android:text="青绿" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+            <RadioButton android:id="@+id/accent_4" android:layout_width="0dp" android:layout_height="64dp" android:text="暖橙" android:layout_weight="1" android:layout_marginEnd="4dp" android:textSize="12sp" android:minWidth="0dp" />
+        </RadioGroup>
+        <Switch android:id="@+id/wallpaper_tone" android:layout_width="match_parent" android:layout_height="48dp" android:text="背景自动配色" />
+<Switch android:id="@+id/appearance_blur" android:layout_width="match_parent" android:layout_height="48dp" android:text="壁纸控件与侧边栏轻度模糊" />
+        <Switch android:id="@+id/appearance_motion" android:layout_width="match_parent" android:layout_height="48dp" android:text="界面动画" />
+        <Button android:layout_width="match_parent" android:layout_height="48dp" android:id="@+id/pick_main" android:text="选择同步背景（主界面与侧边栏）" android:layout_marginTop="8dp" />
+        <Button android:layout_width="match_parent" android:layout_height="48dp" android:id="@+id/clear_main" android:text="恢复默认背景" android:layout_marginTop="8dp" />
+        <Button android:layout_width="match_parent" android:layout_height="48dp" android:id="@+id/pick_avatar" android:text="选择头像" android:layout_marginTop="8dp" />
+        <Button android:layout_width="match_parent" android:layout_height="48dp" android:id="@+id/clear_avatar" android:text="恢复默认头像" android:layout_marginTop="8dp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="界面透明度 30%" android:id="@+id/opacity_label" />
+        <SeekBar android:layout_width="match_parent" android:layout_height="48dp" android:id="@+id/opacity" />
+        <TextView android:id="@+id/wallpaper_opacity_label" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="背景图片透明度 35%" />
+        <SeekBar android:id="@+id/wallpaper_opacity" android:layout_width="match_parent" android:layout_height="48dp" />
+        <Button android:layout_width="match_parent" android:layout_height="56dp" android:id="@+id/appearance_apply" android:text="应用外观设置" android:layout_marginTop="8dp" />
+    </LinearLayout>
+</ScrollView>

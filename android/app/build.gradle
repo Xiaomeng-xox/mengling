@@ -1,0 +1,62 @@
+apply plugin: 'com.android.application'
+def desktop = project.hasProperty('mlDesktopBuild')
+if (!desktop) apply plugin: 'kotlin-android'
+
+android {
+    if (desktop) {
+        namespace "com.example.mengling"
+        packagingOptions { jniLibs { useLegacyPackaging true } }
+        compileSdk { version = release(37) { minorApiLevel = 0 } }
+    } else {
+        compileSdkVersion 36
+    }
+    buildToolsVersion "36.0.0"
+    ndkVersion "30.0.16248370"
+
+    defaultConfig {
+        applicationId "com.example.mengling"
+        minSdkVersion 24  
+        targetSdkVersion 37
+        multiDexEnabled true 
+        versionCode 25
+        versionName "1.0"
+    }
+
+   
+    externalNativeBuild { cmake { path file("src/main/cpp/CMakeLists.txt") } }
+    sourceSets {
+        main { jniLibs.srcDirs = ["src/main/jniLibs"] }
+    }
+    lintOptions {
+        checkReleaseBuilds true
+        abortOnError true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+    if (!desktop) kotlinOptions { jvmTarget = '1.8' }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    implementation 'androidx.palette:palette:1.1.0'
+    implementation 'com.github.bumptech.glide:glide:5.0.10'
+    implementation 'androidx.cardview:cardview:1.0.0'
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.5.0'
+    implementation 'com.squareup.okhttp3:okhttp:5.5.1'
+    implementation 'org.conscrypt:conscrypt-android:2.10.0'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    implementation 'org.chromium.net:cronet-bundled:500.1.0'
+    implementation fileTree(dir: "libs", include: ["*.jar"])
+}

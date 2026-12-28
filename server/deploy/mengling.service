@@ -1,0 +1,28 @@
+[Unit]
+Description=MengLing server
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=mengling
+Group=mengling
+StateDirectory=mengling
+StateDirectoryMode=0700
+LogsDirectory=mengling/default
+LogsDirectoryMode=0700
+WorkingDirectory=/var/lib/mengling
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+UMask=0077
+ExecStartPre=/usr/local/bin/mengling-server /etc/mengling/config.toml check-config
+ExecStart=/usr/local/bin/mengling-server /etc/mengling/config.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target

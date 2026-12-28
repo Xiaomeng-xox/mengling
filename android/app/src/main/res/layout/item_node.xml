@@ -1,0 +1,15 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" android:id="@+id/node_card" android:layout_width="match_parent" android:layout_height="wrap_content">
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="8dp">
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+<ImageView android:id="@+id/node_symbol" android:layout_width="48dp" android:layout_height="48dp" android:padding="13dp" android:src="@drawable/nav_icon_2" android:contentDescription="查看节点详情" android:background="?android:attr/selectableItemBackgroundBorderless" />
+<LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:orientation="vertical">
+<TextView android:id="@+id/node_name" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="16sp" android:fontFamily="sans-serif" android:maxLines="1" android:ellipsize="end" />
+<TextView android:id="@+id/node_address" android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="12sp" android:ellipsize="end" android:maxLines="1" />
+</LinearLayout>
+<ImageView android:id="@+id/node_edit" android:layout_width="48dp" android:layout_height="48dp" android:padding="13dp" android:src="@drawable/md_edit" android:contentDescription="编辑节点" android:background="?android:attr/selectableItemBackgroundBorderless" />
+<ImageView android:id="@+id/node_share" android:layout_width="48dp" android:layout_height="48dp" android:padding="13dp" android:src="@drawable/md_share" android:contentDescription="分享节点" android:background="?android:attr/selectableItemBackgroundBorderless" />
+</LinearLayout>
+<LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical">
+<TextView android:id="@+id/node_state" android:paddingStart="48dp" android:paddingEnd="4dp" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:textSize="12sp" />
+
+</LinearLayout></LinearLayout></LinearLayout>

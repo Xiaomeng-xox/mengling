@@ -1,0 +1,47 @@
+buildscript {
+    ext.mlDesktop = project.hasProperty('mlDesktopBuild')
+    ext.build_gradle_version = mlDesktop ? '8.13.2' : '7.0.2'
+
+    repositories {
+        if (project.hasProperty("mlDesktopBuild")) {
+            google()
+            mavenCentral()
+        } else {
+            maven { url 'https://maven.aliyun.com/repository/public/' }
+            maven { url 'https://maven.aliyun.com/repository/google/' }
+            maven { url 'https://maven.aliyun.com/repository/gradle-plugin/' }
+            maven { url "https://clojars.org/repo/" }
+            maven { url "https://jitpack.io" }
+            google()
+            mavenLocal()
+            mavenCentral()
+        }
+    }
+    dependencies {
+        classpath "com.android.tools.build:gradle:$build_gradle_version"
+        if (!mlDesktop) classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.5.31'
+
+    }
+
+}
+allprojects {
+    repositories {
+        if (project.hasProperty("mlDesktopBuild")) {
+            google()
+            mavenCentral()
+        } else {
+            maven { url 'https://maven.aliyun.com/repository/public/' }
+            maven { url 'https://maven.aliyun.com/repository/google/' }
+            maven { url 'https://maven.aliyun.com/repository/gradle-plugin/' }
+            maven { url "https://clojars.org/repo/" }
+            maven { url "https://jitpack.io" }
+            mavenLocal()
+            mavenCentral()
+            google()
+        }
+    }
+}
+
+task clean(type: Delete) {
+    delete rootProject.buildDir
+}

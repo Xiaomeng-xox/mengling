@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.10)
+project(mlh3 C)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    add_library(mlh3 SHARED mlh3.c)
+    target_compile_options(mlh3 PRIVATE -std=c11 -Wall -Wextra)
+    target_link_libraries(mlh3 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libquiche.so")
+endif()

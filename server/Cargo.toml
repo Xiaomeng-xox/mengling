@@ -1,0 +1,30 @@
+[package]
+name = "mengling-server"
+version = "0.3.0"
+edition = "2024"
+[dependencies]
+quiche = "=0.30.2"
+octets = "0.3.7"
+anyhow = "1"
+tokio = {version="1",features=["rt-multi-thread","macros","net","sync","time","signal","io-util"]}
+tokio-rustls = {version="0.26",default-features=false,features=["aws_lc_rs"]}
+aws-lc-rs = "1"
+p384 = {version="0.13",features=["ecdsa","pkcs8"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+toml = "0.8"
+h2 = "0.4"
+http = "1"
+bytes = "1"
+hex = "0.4"
+rusqlite = {version="0.37",features=["bundled"]}
+humantime = "2"
+
+ipnet = {version="2",features=["serde"]}
+
+webpki-roots = "1"
+hickory-proto = {version="0.25", default-features=false,features=["std"]}
+base64 = "0.22"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"

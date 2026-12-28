@@ -1,0 +1,32 @@
+# 请在 ml 菜单 2 录入真实参数。留空或端口为 0 时应拒绝启动。
+node_key = ""
+node_name = ""
+database_label = ""
+devices_file = ""
+listen_addr = "0.0.0.0:0"
+public_host = ""
+public_port = 0
+cert_file = ""
+key_file = ""
+relay_enabled = true
+relay_udp_enabled = false
+# 0 默认继承系统并允许 H3 监听自适应。仅跟随系统时将 system_only 设为 true。
+relay_udp_socket_buffer = 0
+relay_udp_system_only = false
+relay_ipv6_enabled = false
+allow_tcp_25 = false
+ats_enabled = false
+h3_enabled = false
+remote_monitor = false
+monitor_devices = []
+[routing]
+sniffing = true
+dns_enabled = true
+dns_system_fallback = false
+domainStrategy = "AsIs"
+# 可选 IPIfNonMatch 或 IPOnDemand。按顺序处理，既有安全限制始终有效。
+# [[routing.egress_rules]]
+# action = "block"
+# protocol = "udp"
+# port = 443
+# cidr = "192.0.2.0/24"

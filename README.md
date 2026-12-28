@@ -1,0 +1,47 @@
+# 梦灵 MengLing
+
+梦灵是一个处于实验阶段的自托管网络协议项目，包含 Android 客户端和 Rust 服务端。源码公开，仅限许可证允许的非商业用途。
+
+## 目录
+
+- `server/`：Rust 服务端与 Linux 部署脚本
+- `android/`：Android 客户端
+
+## 构建
+
+服务端：
+
+```bash
+cd server
+cargo build --release --locked
+```
+
+Linux 安装脚本为 `server/deploy/install.sh`，请在 `server/` 目录中使用。
+
+Android：用 Android Studio 打开 `android/`。构建配置见 `android/app/build.gradle`。
+
+### Geo 数据
+
+仓库只包含索引和校验清单，未附带三个 Geo 数据文件。使用内置路由规则前，请将与索引匹配且有权使用的数据放入 `android/app/src/main/assets/geo/`，并在该目录执行 `sha256sum -c SHA256SUMS`。详见 [Geo 说明](android/app/src/main/assets/geo/README.md)。
+
+## License / 项目许可
+
+梦灵自主开发且有权授权的软件代码采用 [PolyForm Noncommercial License 1.0.0](LICENSE) 发布，允许许可证规定的非商业使用、研究、修改及分发。超出许可范围的商业使用须另行授权。第三方组件保留各自许可证，见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+Original software code that MengLing has the right to license is available under the PolyForm Noncommercial License 1.0.0. Commercial use outside its permissions requires separate authorization. Third-party components retain their respective licenses.
+
+[许可与版权声明](LICENSING.md)
+
+Copyright © 2026 xiaoyou.
+
+## 使用声明 / Acceptable use
+
+仅限合法用途，使用者须遵守适用法律及第三方许可。本声明不免除依法应承担的责任。 Use only for lawful purposes and comply with applicable laws and third-party licenses. This statement does not waive legal liability.
+
+构建说明见 [BUILDING.md](BUILDING.md)。
+
+## 视觉素材 / Visual assets
+
+梦灵的品牌标识、角色形象及相关 AI 生成视觉素材由 xiaoyou 策划设计，使用 ChatGPT 辅助生成。第三方视觉素材（如有）遵循各自的授权条款。
+
+MengLing branding, character designs and related AI-generated visual assets were directed by xiaoyou with assistance from ChatGPT. Third-party visual assets, if any, remain subject to their respective licenses.

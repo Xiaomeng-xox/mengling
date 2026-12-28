@@ -1,0 +1,410 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FrameLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/shell"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/drawer_bg">
+
+    <com.example.mengling.AuroraScene
+        android:id="@+id/aurora_scene"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"/>
+
+    <LinearLayout
+        android:id="@+id/main_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <LinearLayout
+            android:id="@+id/home_toolbar"
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/menu"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="菜单"/>
+
+            <ImageView
+                android:id="@+id/home_avatar"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:src="@drawable/avatar_dream"
+                android:scaleType="centerCrop"
+                android:contentDescription="小梦"/>
+
+            <TextView
+                android:id="@+id/brand_cn"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:paddingStart="8dp"
+                android:text="梦灵"
+                android:textSize="19sp"
+                android:fontFamily="sans-serif"/>
+
+            <Button
+                android:id="@+id/search"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="搜索节点"/>
+
+            <Button
+                android:id="@+id/add"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="导入节点"/>
+
+            <Button
+                android:id="@+id/theme"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="外观设置"/>
+
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="6dp"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:id="@+id/count"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:gravity="center"
+                android:paddingLeft="12dp"
+                android:paddingRight="12dp"
+                android:layout_marginEnd="8dp"
+                android:textSize="12sp"/>
+
+            <Space
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1"/>
+
+            <Button
+                android:id="@+id/sort"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="节点排序"/>
+
+        </LinearLayout>
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <ListView
+                android:id="@+id/nodes"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:divider="@android:color/transparent"
+                android:dividerHeight="8dp"
+                android:cacheColorHint="@android:color/transparent"
+                android:scrollbars="none"
+                android:overScrollMode="never"
+                android:listSelector="@android:color/transparent"/>
+
+            <TextView
+                android:id="@+id/empty"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:text="暂无节点，请导入"/>
+
+        </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/connection_card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:layout_marginBottom="5dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:paddingLeft="12dp"
+                android:paddingRight="12dp"
+                android:paddingTop="8dp"
+                android:paddingBottom="8dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/current"
+                        android:maxLines="1"
+                        android:ellipsize="middle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="未连接"
+                        android:textSize="15sp"
+                        android:fontFamily="sans-serif-medium"/>
+
+                    <TextView
+                        android:id="@+id/connection_hint"
+                        android:layout_marginTop="2dp"
+                        android:lineSpacingExtra="2dp"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="出口 IP：待检测"
+                        android:textSize="13sp"/>
+
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/connect"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:contentDescription="连接"
+                    android:text=""/>
+
+            </LinearLayout>
+
+        </LinearLayout>
+
+    </LinearLayout>
+
+    <View
+        android:id="@+id/drawer_scrim"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#201A29"
+        android:visibility="gone"/>
+
+    <ScrollView
+        android:id="@+id/drawer"
+        android:layout_width="240dp"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none"
+        android:overScrollMode="never"
+        android:background="@android:color/transparent">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <ImageView
+                android:layout_width="56dp"
+                android:layout_height="56dp"
+                android:id="@+id/avatar"
+                android:src="@drawable/avatar_dream"
+                android:scaleType="centerCrop"
+                android:contentDescription="梦灵头像"
+                android:layout_gravity="center_horizontal"/>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="梦灵
+MengLing"
+                android:textSize="17sp"
+                android:fontFamily="sans-serif-medium"
+                android:textColor="@color/ink"
+                android:paddingTop="10dp"
+                android:paddingBottom="12dp"
+                android:gravity="center"/>
+
+            <Button
+                android:id="@+id/drawer_close"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="首页"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_0"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_node"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="节点管理"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_2"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_routing"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="路由设置"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_3"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_dns"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="DNS 设置"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_4"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_vpn"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="VPN 设置"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_5"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_logs"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="日志 (Logcat)"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_6"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_stats"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="流量与双端监控"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_7"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_theme"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="外观与主题"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_8"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_settings"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="开源许可"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_9"
+                android:drawablePadding="10dp"/>
+
+            <Button
+                android:id="@+id/drawer_about"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:text="关于梦灵"
+                android:textAllCaps="false"
+                android:gravity="center_vertical|start"
+                android:paddingLeft="10dp"
+                android:textColor="@color/ink"
+                android:background="@drawable/soft_button"
+                android:backgroundTint="@null"
+                android:stateListAnimator="@null"
+                android:layout_marginBottom="0dp"
+                android:textSize="14sp"
+                android:paddingRight="4dp"
+                android:drawableStart="@drawable/nav_icon_10"
+                android:drawablePadding="10dp"/>
+
+        </LinearLayout>
+
+    </ScrollView>
+
+</FrameLayout>
