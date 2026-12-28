@@ -5,7 +5,7 @@
 ## 协议与参与开发
 
 - [梦灵协议 v3 · 实验草案 02](docs/protocol/v3-draft-02.md) 涵盖设备双签认证、H2 中转帧、H3 UDP 协商与错误处理。
-- [协议测试向量](docs/protocol/mengling_v3_vectors.py) 可用 Python 3 独立运行。端到端互通仍需双端联测。
+- [协议测试向量](docs/protocol/v3-draft-02.md#10-互操作测试向量) 包含编码示例和异常输入的预期结果。端到端互通仍需双端联测。
 - 在 [Discussions](https://github.com/Xiaomeng-xox/mengling/discussions) 讨论协议设计、分享使用经验或提问。
 - 欢迎在 [Issues](https://github.com/Xiaomeng-xox/mengling/issues) 报告问题或提出建议，通过 [Pull Requests](https://github.com/Xiaomeng-xox/mengling/pulls) 提交代码与文档。请先阅读[贡献指南](CONTRIBUTING.md)。安全问题请[私下报告](SECURITY.md)。
 
