@@ -9,4 +9,10 @@ SHA256SUMS 和 index.tsv 对应当前数据，不能随意替换。
 
 连接前按当前规则检查实际需要的分组。缺少数据时可取消，或同意通过当前网络访问 GitHub 下载。取消不会修改分流策略。系统在后台恢复 VPN 时不会自行下载，配置错误会保持阻断并等待手动处理。
 
-客户端使用 [Loyalsoldier/v2ray-rules-dat 固定版本](https://github.com/Loyalsoldier/v2ray-rules-dat/tree/8cd39ab5316c24bef113be813f26bf5abea58311) 的 geoip.dat 和 geosite.dat，按 GeoDownload.java 中固定的 SHA-256 校验。下载文件保存在应用私有目录，索引按实际内容生成，geoip-cn:cn 和 geoip-cn:private 使用完整 GeoIP 中的对应分组。此版本与原内置快照可能存在规则差异。更新下载版本时应一起核对版本、两个摘要和分组兼容性。
+## 更新与回滚
+
+在「路由设置」打开「路由数据库 · 更新与回滚」。默认关闭自动更新，未开启时不会定时联系上游。手动点击「检查并更新」会立即检查并下载，也可能消耗移动流量。打开自动更新后，Android JobScheduler 每 24 小时在非计费网络下安排一次任务，具体执行时间由系统决定。声明 RECEIVE_BOOT_COMPLETED 用于在重启后保留已启用的系统任务。
+
+数据来自 [Loyalsoldier/v2ray-rules-dat 稳定发布](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest)。客户端通过 GitHub Releases API 获取一次发布时间标签，并从同一标签下载 geoip.dat、geosite.dat 及相应的 .sha256sum。若 API 返回文件摘要，也需匹配。校验值来自同一发布源，用于检查内容一致性，未提供独立签名验证。已有下载版本会复用摘要相同且校验通过的本地文件。
+
+校验完成后按实际内容建立索引。geoip-cn:cn 和 geoip-cn:private 使用完整 GeoIP 中的对应分组，内容可能与内置快照不同。新库需通过默认规则和已保存规则检查，下一次连接才启用。失败时保留原库。存在可用旧版本时可以回滚，手动回滚会关闭自动更新。旧客户端已下载的数据仍可离线读取。

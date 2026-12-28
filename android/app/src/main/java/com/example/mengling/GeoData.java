@@ -11,11 +11,15 @@ final class GeoData {
   }
 
   private static final int MAX_GROUP = 8 * 1024 * 1024, MAX_RECORDS = 350000;
-  private static Source source;
+  private static Source source, original;
   private static Map<String, Entry> index;
 
   static synchronized void init(Source s) {
-    if (source == null) source = s;
+    if (original == null) original = source = s;
+  }
+
+  static synchronized Source bundled() {
+    return original;
   }
 
   static synchronized Source replace(Source next) {

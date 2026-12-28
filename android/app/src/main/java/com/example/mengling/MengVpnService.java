@@ -1014,7 +1014,7 @@ public final class MengVpnService extends VpnService {
     }
 
     private final class RetryState {
-      boolean nativeUnsafe, probeStarted;
+      boolean nativeUnsafe, probeStarted, routesReady;
       long retry = 250, nextEnrollmentAt;
       String deviceId = "", registrationState = "";
     }
@@ -1258,7 +1258,10 @@ public final class MengVpnService extends VpnService {
         throw new IOException("native_stop_unconfirmed");
       attempt.stage = "route_preflight";
       healthPhase("route_preflight", 60000);
-      GeoDownload.check(MengVpnService.this, rules);
+      if (!state.routesReady) {
+        GeoDownload.check(MengVpnService.this, rules);
+        state.routesReady = true;
+      }
       if (cancelled) return false;
       attempt.stage = "physical_network";
       healthPhase("physical_network", 60000);

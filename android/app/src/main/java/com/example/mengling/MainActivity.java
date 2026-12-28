@@ -1586,10 +1586,97 @@ public final class MainActivity extends Activity {
         .start();
   }
 
+  private void showGeoSettings() {
+    final LinearLayout box = column();
+    settingNote(box, "Loyalsoldier · GitHub Releases",
+        "通过当前网络检查稳定版，仅下载变化的文件，首次约 30 MB。校验后下次连接生效。");
+    final TextView status = text(GeoDownload.summary(this), 14, appearance.nodeStatusColor(), true);
+    box.addView(status);
+    final Switch automatic = vpnSwitch(box, "每天自动更新 · 仅非计费网络",
+        GeoDownload.prefs(this).getBoolean("auto", false));
+    automatic.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+      public void onCheckedChanged(CompoundButton button, boolean enabled) {
+        if (enabled == GeoDownload.prefs(MainActivity.this).getBoolean("auto", false)) return;
+        if (!GeoUpdateJob.enable(MainActivity.this, enabled)) {
+          button.setChecked(false);
+          Toast.makeText(MainActivity.this, "无法安排后台更新，已关闭", Toast.LENGTH_LONG).show();
+        }
+      }
+    });
+    final Button update = new Button(this);
+    update.setText("检查并更新");
+    box.addView(update);
+    final Button rollback = new Button(this);
+    rollback.setText("回滚到上一版");
+    rollback.setEnabled(GeoDownload.prefs(this).contains("previous"));
+    box.addView(rollback);
+    final MengDialog dialog = dialogBuilder().setTitle("路由数据库").setView(box)
+        .setNegativeButton("关闭", null).create();
+    View.OnClickListener action = new View.OnClickListener() {
+      public void onClick(View v) {
+        if (routeWorker != null) {
+          Toast.makeText(MainActivity.this, "正在处理路由数据库", Toast.LENGTH_SHORT).show();
+          return;
+        }
+        final boolean restore = v == rollback;
+        final Context app = getApplicationContext();
+        final String rules = Routing.savedRules(prefs);
+        status.setText(restore ? "正在校验上一版…" : "正在检查并校验数据库…");
+        update.setEnabled(false);
+        rollback.setEnabled(false);
+        automatic.setEnabled(false);
+        routeWorker = new Thread(new Runnable() {
+          public void run() {
+            final Thread owner = Thread.currentThread();
+            String message;
+            try {
+              if (restore) {
+                message = GeoDownload.rollback(app, rules);
+                if (!GeoDownload.prefs(app).getBoolean("auto", false)) GeoUpdateJob.enable(app, false);
+              } else {
+                message = GeoDownload.update(app, rules, false);
+              }
+            } catch (Exception error) {
+              message = restore ? "上一版不可用，已保留当前版本" : "更新失败，请检查网络、存储和规则分组";
+              Diagnostics.event("vpn", "route_preflight", restore ? "rollback_failed" : "update_failed", -1);
+            }
+            final String result = message;
+            runOnUiThread(new Runnable() {
+              public void run() {
+                if (owner != routeWorker) return;
+                routeWorker = null;
+                if (disposed || isFinishing() || isDestroyed()) return;
+                if (!dialog.isShowing()) {
+                  if (foreground) Toast.makeText(MainActivity.this, result, Toast.LENGTH_LONG).show();
+                  return;
+                }
+                status.setText(result + "\n" + GeoDownload.summary(app));
+                automatic.setChecked(GeoDownload.prefs(app).getBoolean("auto", false));
+                automatic.setEnabled(true);
+                update.setEnabled(true);
+                rollback.setEnabled(GeoDownload.prefs(app).contains("previous"));
+              }
+            });
+          }
+        }, "ml-geo-manual");
+        routeWorker.start();
+      }
+    };
+    update.setOnClickListener(action);
+    rollback.setOnClickListener(action);
+    dialog.show();
+  }
+
   private void networkSettings(final boolean routing) {
     final android.content.SharedPreferences vp = getSharedPreferences(MengVpnService.PREFS, MODE_PRIVATE);
     LinearLayout box = column();
     if (routing) {
+      Button database = new Button(this);
+      database.setText("路由数据库 · 更新与回滚");
+      box.addView(database);
+      database.setOnClickListener(new View.OnClickListener() {
+        public void onClick(View view) { showGeoSettings(); }
+      });
       settingNote(
           box,
           "WebRTC 防护 · 默认开启",
@@ -3721,7 +3808,7 @@ public final class MainActivity extends Activity {
 
   private void confirmGeoDownload(final Node node, final String origin, final String authId) {
     dialogBuilder().setTitle("路由数据库缺失或损坏")
-        .setMessage("是否在启动 VPN 前通过当前网络从 GitHub 下载 Loyalsoldier 的 GeoIP 和 GeoSite？"
+        .setMessage("是否在启动 VPN 前通过当前网络从 GitHub 下载 Loyalsoldier 最新稳定版 GeoIP 和 GeoSite？"
             + "约 30 MB，可能使用移动流量。上游规则可能与内置版本不同。校验通过后将继续连接。")
         .setNegativeButton("取消", null)
         .setPositiveButton("下载并连接", new android.content.DialogInterface.OnClickListener() {

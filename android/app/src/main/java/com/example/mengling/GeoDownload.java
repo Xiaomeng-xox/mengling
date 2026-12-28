@@ -1,105 +1,241 @@
 package com.example.mengling;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import java.io.*;
-import java.net.URL;
 import java.security.MessageDigest;
 import java.util.*;
-import javax.net.ssl.HttpsURLConnection;
 
-/** GeoIP 和 GeoSite 必须来自同一次发布。下载与校验只在后台执行。 */
+/** 版本目录只写一次。更新只切换下次连接使用的目录，运行中的会话保留原有数据。 */
 final class GeoDownload {
-  private static final String VERSION = "8cd39ab5316c24bef113be813f26bf5abea58311";
-  private static final String BASE =
-      "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/" + VERSION + "/";
-  private static final String[] FILES = {"geoip.dat", "geosite.dat"};
-  private static final String[] HASHES = {
-      "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
-      "400682ef3f25b6ef6a5881e205409284f79ebd990436d3ebe97d40666e9f824c"
-  };
-  private static final int MAX_FILE = 64 * 1024 * 1024;
-  private static File active;
+  static final String[] FILES = {"geoip.dat", "geosite.dat"};
+  static final int MAX_FILE = 64 * 1024 * 1024;
+  private static final String LEGACY = "8cd39ab5316c24bef113be813f26bf5abea58311";
+  private static final String BUILTIN = "assets";
+  private static final Object UPDATE = new Object();
+  private static volatile String active = BUILTIN;
 
   private GeoDownload() {}
 
-  private static File directory(Context context) {
-    return new File(context.getNoBackupFilesDir(), "geo-" + VERSION);
+  static SharedPreferences prefs(Context c) {
+    return c.getSharedPreferences("ml_geo_updates", Context.MODE_PRIVATE);
   }
 
-  static synchronized void check(Context context, String rules) throws Exception {
+  private static File dir(Context c, String key) {
+    return new File(c.getNoBackupFilesDir(), "geo-" + key);
+  }
+
+  private static String selected(Context c) {
+    String key = prefs(c).getString("selected", null);
+    if (key != null) return key;
+    return dir(c, LEGACY).isDirectory() ? LEGACY : BUILTIN;
+  }
+
+  private static String label(String key) {
+    if (BUILTIN.equals(key)) return "内置资源";
+    if (LEGACY.equals(key)) return "旧版离线库";
+    return key.substring(0, 12);
+  }
+
+  static String summary(Context c) {
+    String key = selected(c);
+    String previous = prefs(c).getString("previous", null);
+    return "下次连接使用 " + label(key)
+        + (previous == null ? "" : "  ·  可回滚至 " + label(previous));
+  }
+
+  private static String[] hashes(File folder) throws IOException {
+    if (folder.getName().equals("geo-" + LEGACY)) {
+      // 只用于读取升级前已下载的本地文件。
+      return new String[] {
+          "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc",
+          "400682ef3f25b6ef6a5881e205409284f79ebd990436d3ebe97d40666e9f824c"
+      };
+    }
+    try (DataInputStream in = new DataInputStream(new FileInputStream(new File(folder, "hashes")))) {
+      String[] values = {in.readUTF(), in.readUTF()};
+      for (String value : values)
+        if (!value.matches("[0-9a-f]{64}")) throw new IOException("geo_manifest");
+      return values;
+    }
+  }
+
+  private static GeoData.Source source(Context c, String key) throws Exception {
+    if (BUILTIN.equals(key)) return GeoData.bundled();
+    File folder = dir(c, key);
+    String[] sums = hashes(folder);
+    for (int i = 0; i < FILES.length; i++) {
+      try (InputStream in = new FileInputStream(new File(folder, FILES[i]))) {
+        verify(in, null, sums[i]);
+      }
+    }
+    return files(folder, buildIndex(folder));
+  }
+
+  static synchronized void check(Context c, String rules) throws Exception {
+    String key = selected(c);
     try {
+      activate(c, key, rules);
+    } catch (InterruptedIOException cancelled) {
+      throw cancelled;
+    } catch (Exception failed) {
+      String previous = prefs(c).getString("previous", null);
+      if (previous == null && !BUILTIN.equals(key)) previous = BUILTIN;
+      if (previous == null || previous.equals(key)) throw failed;
+      try {
+        activate(c, previous, rules);
+      } catch (Exception unavailable) {
+        throw failed;
+      }
+      prefs(c).edit().putString("selected", previous).remove("previous").apply();
+      Diagnostics.event("vpn", "route_preflight", "geo_fallback", -1);
+    }
+  }
+
+  private static void activate(Context c, String key, String rules) throws Exception {
+    if (active.equals(key)) {
       Routing.compile(rules);
-    } catch (IOException bundled) {
-      File dir = directory(context);
-      if (active != null && "geo_group_missing_or_large".equals(bundled.getMessage()))
-        throw new IllegalArgumentException("geo_group_missing_or_large", bundled);
-      if (!dir.isDirectory()) throw bundled;
-      for (int i = 0; i < FILES.length; i++) {
-        try (InputStream in = new FileInputStream(new File(dir, FILES[i]))) {
-          verify(in, null, i);
+      return;
+    }
+    GeoData.Source next = source(c, key);
+    synchronized (Routing.class) {
+      synchronized (GeoData.class) {
+        GeoData.Source old = GeoData.replace(next);
+        try {
+          Routing.resetCache();
+          Routing.compile(rules);
+          active = key;
+        } catch (Exception error) {
+          GeoData.replace(old);
+          Routing.resetCache();
+          throw error;
         }
       }
-      try {
-        activate(dir, rules);
-      } catch (IOException invalid) {
-        if ("geo_group_missing_or_large".equals(invalid.getMessage()))
-          throw new IllegalArgumentException("geo_group_missing_or_large", invalid);
-        throw invalid;
+    }
+  }
+
+  private static void validate(GeoData.Source candidate, String rules) throws Exception {
+    synchronized (Routing.class) {
+      synchronized (GeoData.class) {
+        GeoData.Source old = GeoData.replace(candidate);
+        try {
+          Routing.validateDatabase(rules);
+        } finally {
+          GeoData.replace(old);
+        }
       }
     }
   }
 
-  static synchronized void install(Context context, String rules) throws Exception {
-    File dir = directory(context);
-    File tmp = new File(dir.getParentFile(), dir.getName() + ".part");
-    if (!tmp.isDirectory() && !tmp.mkdir()) throw new IOException("geo_storage");
-    try {
-      for (int i = 0; i < FILES.length; i++) {
-        checkCancelled();
-        download(tmp, i);
-      }
-      byte[] index = buildIndex(tmp);
+  static void install(Context c, String rules) throws Exception {
+    update(c, rules, false);
+    check(c, rules);
+  }
+
+  static String update(Context c, String rules, boolean automatic) throws Exception {
+    synchronized (UPDATE) {
       checkCancelled();
-      if (dir.exists()) {
-        remove(dir);
+      if (automatic && !prefs(c).getBoolean("auto", false)) return "自动更新已关闭";
+      GeoRelease release = GeoRelease.latest();
+      String current = selected(c);
+      if (!BUILTIN.equals(current) && !LEGACY.equals(current)
+          && release.tag.compareTo(label(current)) < 0) throw new IOException("geo_downgrade");
+      File old = dir(c, current);
+      String[] sums = null;
+      if (!BUILTIN.equals(current)) {
+        try {
+          sums = hashes(old);
+          if (release.tag.equals(label(current)) && Arrays.equals(sums, release.hashes)) {
+            validate(source(c, current), rules);
+            return "已是最新版本 " + release.tag;
+          }
+        } catch (IOException damaged) {
+          checkCancelled();
+        }
       }
-      if (!tmp.renameTo(dir)) throw new IOException("geo_storage");
-      activate(dir, rules, index);
-    } finally {
+      String key = release.tag + "-" + UUID.randomUUID();
+      File target = dir(c, key);
+      File tmp = dir(c, "pending");
       remove(tmp);
+      if (!tmp.mkdir()) throw new IOException("geo_storage");
+      try {
+        for (int i = 0; i < FILES.length; i++) {
+          File out = new File(tmp, FILES[i]);
+          if (sums != null && release.hashes[i].equals(sums[i])) {
+            try (InputStream in = new FileInputStream(new File(old, FILES[i]));
+                FileOutputStream copy = new FileOutputStream(out)) {
+              verify(in, copy, sums[i]);
+              copy.getFD().sync();
+              continue;
+            } catch (IOException damaged) {
+              checkCancelled();
+            }
+          }
+          release.download(out, i);
+        }
+        try (FileOutputStream raw = new FileOutputStream(new File(tmp, "hashes"));
+            DataOutputStream out = new DataOutputStream(raw)) {
+          for (String sum : release.hashes) out.writeUTF(sum);
+          raw.getFD().sync();
+        }
+        validate(files(tmp, buildIndex(tmp)), rules);
+        String previous = current;
+        try {
+          validate(source(c, current), rules);
+        } catch (Exception invalid) {
+          previous = prefs(c).getString("previous", null);
+        }
+        synchronized (GeoDownload.class) {
+          checkCancelled();
+          if (!current.equals(selected(c)) || (automatic && !prefs(c).getBoolean("auto", false)))
+            throw new IOException("geo_update_cancelled");
+          if (!tmp.renameTo(target)) throw new IOException("geo_storage");
+          if (!prefs(c).edit().putString("selected", key).putString("previous", previous).commit())
+            throw new IOException("geo_storage");
+          prune(c, key, previous);
+        }
+        return "已更新至 " + release.tag + "，下次连接生效";
+      } finally {
+        remove(tmp);
+      }
     }
   }
 
-  private static void checkCancelled() throws InterruptedIOException {
+  static String rollback(Context c, String rules) throws Exception {
+    synchronized (UPDATE) {
+      synchronized (GeoDownload.class) {
+        String previous = prefs(c).getString("previous", null);
+        if (previous == null) return "没有可回滚的版本";
+        validate(source(c, previous), rules);
+        checkCancelled();
+        if (!prefs(c).edit().putString("selected", previous).remove("previous")
+            .putBoolean("auto", false).commit()) throw new IOException("geo_storage");
+        return "已回滚至 " + label(previous) + "，下次连接生效。自动更新已关闭";
+      }
+    }
+  }
+
+  private static void prune(Context c, String key, String previous) {
+    File[] dirs = c.getNoBackupFilesDir().listFiles();
+    if (dirs == null) return;
+    for (File folder : dirs) {
+      String name = folder.getName();
+      if (!name.matches("geo-[0-9]{12}-[a-f0-9-]{36}")) continue;
+      String id = name.substring(4);
+      if (!key.equals(id) && !id.equals(previous) && !id.equals(active)) remove(folder);
+    }
+  }
+  static void checkCancelled() throws InterruptedIOException {
     if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("geo_cancelled");
   }
 
   private static void remove(File dir) {
     for (String f : FILES) new File(dir, f).delete();
+    new File(dir, "hashes").delete();
     dir.delete();
   }
 
-  private static void download(File dir, int i) throws Exception {
-    HttpsURLConnection c = (HttpsURLConnection) new URL(BASE + FILES[i]).openConnection();
-    c.setInstanceFollowRedirects(false);
-    c.setUseCaches(false);
-    c.setConnectTimeout(15000);
-    c.setReadTimeout(30000);
-    c.setRequestProperty("Accept-Encoding", "identity");
-    try {
-      if (c.getResponseCode() != 200 || c.getContentLengthLong() > MAX_FILE)
-        throw new IOException("geo_http");
-      try (InputStream in = c.getInputStream();
-          FileOutputStream out = new FileOutputStream(new File(dir, FILES[i]))) {
-        verify(in, out, i);
-        out.getFD().sync();
-      }
-    } finally {
-      c.disconnect();
-    }
-  }
-
-  private static void verify(InputStream in, OutputStream out, int i) throws Exception {
+  static void verify(InputStream in, OutputStream out, String hash) throws Exception {
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
     byte[] buf = new byte[32768];
     int total = 0;
@@ -114,16 +250,12 @@ final class GeoDownload {
     }
     byte[] bytes = digest.digest();
     for (int j = 0; j < bytes.length; j++)
-      if ((bytes[j] & 255) != Integer.parseInt(HASHES[i].substring(j * 2, j * 2 + 2), 16))
+      if ((bytes[j] & 255) != Integer.parseInt(hash.substring(j * 2, j * 2 + 2), 16))
         throw new IOException("geo_checksum");
   }
 
-  private static void activate(File dir, String rules) throws Exception {
-    activate(dir, rules, buildIndex(dir));
-  }
-
-  private static void activate(final File dir, String rules, final byte[] index) throws Exception {
-    GeoData.Source files = new GeoData.Source() {
+  private static GeoData.Source files(final File dir, final byte[] index) {
+    return new GeoData.Source() {
       public InputStream open(String name) throws IOException {
         if ("geo/index.tsv".equals(name)) return new ByteArrayInputStream(index);
         for (String file : FILES)
@@ -131,20 +263,6 @@ final class GeoDownload {
         throw new IOException("geo_file");
       }
     };
-    synchronized (Routing.class) {
-      synchronized (GeoData.class) {
-        GeoData.Source old = GeoData.replace(files);
-        try {
-          Routing.resetCache();
-          Routing.compile(rules);
-          active = dir;
-        } catch (Exception error) {
-          GeoData.replace(old);
-          Routing.resetCache();
-          throw error;
-        }
-      }
-    }
   }
 
   // 文件最外层是 repeated GeoIP / GeoSite。逐组扫描，避免将整库载入内存。

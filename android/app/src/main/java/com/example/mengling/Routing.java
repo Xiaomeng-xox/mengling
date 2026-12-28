@@ -509,6 +509,11 @@ final class Routing {
   }
 
   // 规则文本未变化时复用上次编译结果。
+  static void validateDatabase(String text) throws Exception {
+    parse(DEFAULT_RULES, true);
+    if (!DEFAULT_RULES.equals(text)) parse(text, true);
+  }
+
   static synchronized void resetCache() {
     cached = null;
   }
