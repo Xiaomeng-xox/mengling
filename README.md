@@ -29,7 +29,9 @@ Android：用 Android Studio 打开 `android/`。构建配置见 `android/app/bu
 
 ### Geo 数据
 
-仓库只包含索引和校验清单，未附带三个 Geo 数据文件。使用内置路由规则前，请将与索引匹配且有权使用的数据放入 `android/app/src/main/assets/geo/`，并在该目录执行 `sha256sum -c SHA256SUMS`。详见 [Geo 说明](android/app/src/main/assets/geo/README.md)。
+仓库不附带 Geo 数据文件。若要在 APK 中内置路由数据库，构建前将同一来源、同一版本的 `geoip.dat` 和 `geosite.dat` 放入 `android/app/src/main/assets/geo/` 即可。客户端会根据文件内容生成索引。
+
+客户端优先使用可用的本地数据。当前规则所需的数据缺失时，可从本地导入或选择来源下载。自动更新默认关闭。详见 [Geo 说明](android/app/src/main/assets/geo/README.md)。
 
 ## License / 项目许可
 
