@@ -228,6 +228,13 @@ final class Diagnostics {
     return (System.nanoTime() - mark) / 1000000L;
   }
 
+  static void geo(String event, String phase, String source, String network, int bytes, long ms) {
+    if (privateDir == null) return;
+    String fields = " phase=" + token(phase) + " source=" + token(source)
+        + " network=" + token(network) + " bytes=" + Math.max(0, bytes);
+    enqueue(format("vpn", "route_preflight", event, ms, fields), true);
+  }
+
   static void event(String component, String stage, String outcome, long elapsedMs) {
     if (privateDir != null)
       enqueue(

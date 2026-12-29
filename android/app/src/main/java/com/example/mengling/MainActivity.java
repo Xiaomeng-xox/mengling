@@ -1586,12 +1586,117 @@ public final class MainActivity extends Activity {
         .start();
   }
 
+  private final class RouteProgress implements GeoDownload.Progress {
+    final TextView status;
+    final ProgressBar bar;
+
+    RouteProgress(LinearLayout box, TextView status) {
+      this.status = status;
+      bar = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+      bar.setMax(1000);
+      ColorStateList tint = ColorStateList.valueOf(appearance.nodeStatusColor());
+      bar.setProgressTintList(tint);
+      bar.setIndeterminateTintList(tint);
+      bar.setVisibility(View.GONE);
+      box.addView(bar, ViewGroup.LayoutParams.MATCH_PARENT, dp(16));
+    }
+
+    void start() {
+      bar.setIndeterminate(true);
+      bar.setVisibility(View.VISIBLE);
+    }
+
+    private long baseline;
+    private int offset;
+    private boolean awaitingBody;
+    private String previous;
+    private String detail = "";
+
+    private long nextNetworkCheck;
+    private String networkName = "当前网络";
+
+    private String networkLabel() {
+      try {
+        android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+        if (cm == null) return "当前网络";
+        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(cm.getActiveNetwork());
+        if (caps == null) return "未联网";
+        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) return "VPN";
+        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return "Wi-Fi";
+        if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) return "移动网络";
+      } catch (SecurityException ignored) {}
+      return "当前网络";
+    }
+
+    public void show(final String stage, final int bytes, final long length) {
+      final Thread owner = Thread.currentThread();
+      final long now = System.nanoTime();
+      if (now >= nextNetworkCheck || length == 0) {
+        networkName = networkLabel();
+        nextNetworkCheck = now + 1000000000L;
+      }
+      final String network = networkName;
+      runOnUiThread(new Runnable() {
+        public void run() {
+          if (disposed || isFinishing() || isDestroyed() || owner != routeWorker
+              || !bar.isAttachedToWindow()) return;
+          if (!stage.equals(previous) || length == 0 || bytes < offset || awaitingBody) {
+            awaitingBody = length == 0;
+            baseline = now;
+            offset = bytes;
+            previous = stage;
+          }
+          bar.setIndeterminate(length <= 0);
+          String info = "";
+          if (length > 0) {
+            int percent = (int) Math.min(1000L, bytes * 1000L / length);
+            bar.setProgress(percent);
+            info = String.format(java.util.Locale.ROOT, "\n%.1f%%   %.2f / %.2f MB",
+                percent / 10.0, bytes / 1000000.0, length / 1000000.0);
+          } else if (bytes > 0) {
+            info = String.format(java.util.Locale.ROOT, "\n已下载 %.2f MB", bytes / 1000000.0);
+          }
+          double seconds = (now - baseline) / 1.0e9;
+          if (seconds >= 0.5 && bytes > offset) {
+            double rate = (bytes - offset) / seconds;
+            info += String.format(java.util.Locale.ROOT, "\n%.2f MB/s", rate / 1000000.0);
+            if (length > bytes) info += "  ·  预计剩余 " + (long) Math.ceil((length - bytes) / rate) + " 秒";
+          }
+          detail = stage + info + "\n" + network;
+          status.setText(detail);
+        }
+      });
+    }
+  }
+
+  private void routeFailure(final Node node, final String origin, final String authId,
+      final String reason, final String detail) {
+    dialogBuilder().setTitle("路由数据库下载失败").setMessage(reason + "。未启动 VPN。")
+        .setNegativeButton("取消", null)
+        .setNeutralButton("查看详情", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface dialog, int which) {
+            dialogBuilder().setTitle("下载详情").setMessage(reason + "\n" + detail)
+                .setPositiveButton("返回", new android.content.DialogInterface.OnClickListener() {
+                  public void onClick(android.content.DialogInterface d, int button) {
+                    routeFailure(node, origin, authId, reason, detail);
+                  }
+                }).show();
+          }
+        })
+        .setPositiveButton("重新下载", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface dialog, int which) {
+            prepareRoutes(node, origin, authId, true);
+          }
+        }).show();
+  }
+
   private void showGeoSettings() {
     final LinearLayout box = column();
-    settingNote(box, "Loyalsoldier · GitHub Releases",
-        "通过当前网络检查稳定版，仅下载变化的文件，首次约 30 MB。校验后下次连接生效。");
+    settingNote(box, "Loyalsoldier · GitHub / jsDelivr",
+        "优先检查稳定版，首次获取版本失败时可使用备用快照。仅下载变化的文件，首次约 30 MB。校验后下次连接生效。");
     final TextView status = text(GeoDownload.summary(this), 14, appearance.nodeStatusColor(), true);
     box.addView(status);
+    final RouteProgress meter = new RouteProgress(box, status);
     final Switch automatic = vpnSwitch(box, "每天自动更新 · 仅非计费网络",
         GeoDownload.prefs(this).getBoolean("auto", false));
     automatic.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -1606,6 +1711,17 @@ public final class MainActivity extends Activity {
     final Button update = new Button(this);
     update.setText("检查并更新");
     box.addView(update);
+    final Button cancelUpdate = new Button(this);
+    cancelUpdate.setText("取消下载");
+    cancelUpdate.setVisibility(View.GONE);
+    cancelUpdate.setOnClickListener(new View.OnClickListener() {
+      public void onClick(View v) {
+        cancelUpdate.setEnabled(false);
+        status.setText("正在取消下载…");
+        GeoDownload.cancel(routeWorker);
+      }
+    });
+    box.addView(cancelUpdate);
     final Button rollback = new Button(this);
     rollback.setText("回滚到上一版");
     rollback.setEnabled(GeoDownload.prefs(this).contains("previous"));
@@ -1622,6 +1738,9 @@ public final class MainActivity extends Activity {
         final Context app = getApplicationContext();
         final String rules = Routing.savedRules(prefs);
         status.setText(restore ? "正在校验上一版…" : "正在检查并校验数据库…");
+        meter.start();
+        cancelUpdate.setEnabled(true);
+        cancelUpdate.setVisibility(restore ? View.GONE : View.VISIBLE);
         update.setEnabled(false);
         rollback.setEnabled(false);
         automatic.setEnabled(false);
@@ -1634,11 +1753,12 @@ public final class MainActivity extends Activity {
                 message = GeoDownload.rollback(app, rules);
                 if (!GeoDownload.prefs(app).getBoolean("auto", false)) GeoUpdateJob.enable(app, false);
               } else {
-                message = GeoDownload.update(app, rules, false);
+                message = GeoDownload.update(app, rules, false, meter);
               }
             } catch (Exception error) {
-              message = restore ? "上一版不可用，已保留当前版本" : "更新失败，请检查网络、存储和规则分组";
-              Diagnostics.event("vpn", "route_preflight", restore ? "rollback_failed" : "update_failed", -1);
+              message = restore ? "上一版不可用，已保留当前版本" : GeoRelease.failure(error);
+              if (!restore && !"geo_cancelled".equals(error.getMessage())) message += "，可点下方按钮重试";
+              if (restore) Diagnostics.event("vpn", "route_preflight", "rollback_failed", -1);
             }
             final String result = message;
             runOnUiThread(new Runnable() {
@@ -1650,6 +1770,8 @@ public final class MainActivity extends Activity {
                   if (foreground) Toast.makeText(MainActivity.this, result, Toast.LENGTH_LONG).show();
                   return;
                 }
+                cancelUpdate.setVisibility(View.GONE);
+                meter.bar.setVisibility(View.GONE);
                 status.setText(result + "\n" + GeoDownload.summary(app));
                 automatic.setChecked(GeoDownload.prefs(app).getBoolean("auto", false));
                 automatic.setEnabled(true);
@@ -3753,11 +3875,21 @@ public final class MainActivity extends Activity {
         || !node.id.equals(selected) || permissionPending || MengVpnService.running()) return;
     final String rules = Routing.savedRules(prefs);
     final android.content.Context app = getApplicationContext();
+    final LinearLayout box = download ? column() : null;
+    final RouteProgress meter;
+    if (download) {
+      TextView status = text("正在准备下载…", 14, appearance.nodeStatusColor(), true);
+      box.addView(status);
+      meter = new RouteProgress(box, status);
+      meter.start();
+    } else {
+      meter = null;
+    }
     final MengDialog progress = download ? dialogBuilder().setTitle("正在下载路由数据库")
-        .setMessage("下载后会校验文件并生成索引，请稍候。")
+        .setView(box)
         .setNegativeButton("取消", new android.content.DialogInterface.OnClickListener() {
           public void onClick(android.content.DialogInterface dialog, int which) {
-            if (routeWorker != null) routeWorker.interrupt();
+            GeoDownload.cancel(routeWorker);
             routeWorker = null;
           }
         }).create() : null;
@@ -3770,12 +3902,12 @@ public final class MainActivity extends Activity {
         final Thread owner = Thread.currentThread();
         Exception failure = null;
         try {
-          if (download) GeoDownload.install(app, rules);
+          if (download) GeoDownload.install(app, rules, meter);
           else GeoDownload.check(app, rules);
         } catch (Exception error) {
           failure = error;
-          Diagnostics.event("vpn", "route_preflight",
-              download ? "download_failed" : error instanceof java.io.IOException
+          if (!download) Diagnostics.event("vpn", "route_preflight",
+              error instanceof java.io.IOException
                   ? "geo_unavailable" : "invalid_rules", -1);
         }
         final Exception result = failure;
@@ -3792,11 +3924,11 @@ public final class MainActivity extends Activity {
               continueVpn(node, origin, authId);
             } else if (!download && result instanceof java.io.IOException) {
               confirmGeoDownload(node, origin, authId);
+            } else if (download) {
+              routeFailure(node, origin, authId, GeoRelease.failure(result), meter.detail);
             } else {
-              dialogBuilder().setTitle(download ? "路由数据库修复失败" : "路由规则无效")
-                  .setMessage(download
-                      ? "请检查网络、存储空间和规则组。文件须通过校验才能启用。未启动 VPN，可稍后手动重试。"
-                      : "请检查路由设置中的规则和分组，修正后再连接。")
+              dialogBuilder().setTitle("路由规则无效")
+                  .setMessage("请检查路由设置中的规则和分组，修正后再连接。")
                   .setPositiveButton("知道了", null).show();
             }
           }
@@ -3808,7 +3940,7 @@ public final class MainActivity extends Activity {
 
   private void confirmGeoDownload(final Node node, final String origin, final String authId) {
     dialogBuilder().setTitle("路由数据库缺失或损坏")
-        .setMessage("是否在启动 VPN 前通过当前网络从 GitHub 下载 Loyalsoldier 最新稳定版 GeoIP 和 GeoSite？"
+        .setMessage("是否在启动 VPN 前下载 GeoIP 和 GeoSite？优先使用 GitHub，失败时可通过 jsDelivr 下载，首次安装可能使用备用快照。"
             + "约 30 MB，可能使用移动流量。上游规则可能与内置版本不同。校验通过后将继续连接。")
         .setNegativeButton("取消", null)
         .setPositiveButton("下载并连接", new android.content.DialogInterface.OnClickListener() {
@@ -4138,7 +4270,7 @@ public final class MainActivity extends Activity {
   @Override
   protected void onDestroy() {
     disposed = true;
-    if (routeWorker != null) routeWorker.interrupt();
+    GeoDownload.cancel(routeWorker);
     routeWorker = null;
     vpnUiHandler.removeCallbacksAndMessages(null);
     channelRefresh = null;

@@ -127,78 +127,153 @@ final class GeoDownload {
     }
   }
 
-  static void install(Context c, String rules) throws Exception {
-    update(c, rules, false);
-    check(c, rules);
+  interface Progress {
+    void show(String stage, int bytes, long length);
+  }
+
+  private static final Progress SILENT = new Progress() {
+    public void show(String stage, int bytes, long length) {}
+  };
+
+  static void install(Context c, String rules, Progress progress) throws Exception {
+    update(c, rules, false, progress);
+    progress.show("正在加载路由规则…", 0, 0);
+    try {
+      check(c, rules);
+    } catch (Exception error) {
+      String code = Thread.currentThread().isInterrupted() ? "geo_cancelled" : "geo_rules_failed";
+      Diagnostics.event("vpn", "route_preflight", code, -1);
+      throw new IOException(code, error);
+    }
   }
 
   static String update(Context c, String rules, boolean automatic) throws Exception {
+    return update(c, rules, automatic, SILENT);
+  }
+
+  static String update(Context c, String rules, boolean automatic, Progress progress) throws Exception {
     synchronized (UPDATE) {
       checkCancelled();
       if (automatic && !prefs(c).getBoolean("auto", false)) return "自动更新已关闭";
-      GeoRelease release = GeoRelease.latest();
-      String current = selected(c);
-      if (!BUILTIN.equals(current) && !LEGACY.equals(current)
-          && release.tag.compareTo(label(current)) < 0) throw new IOException("geo_downgrade");
-      File old = dir(c, current);
-      String[] sums = null;
-      if (!BUILTIN.equals(current)) {
+      GeoTransfer transfer = new GeoTransfer(c, progress);
+      activeTransfer = transfer;
+      try {
+        transfer.log("geo_start");
+        String current = selected(c);
+        boolean first = !automatic && BUILTIN.equals(current);
+        String result;
         try {
-          sums = hashes(old);
-          if (release.tag.equals(label(current)) && Arrays.equals(sums, release.hashes)) {
-            validate(source(c, current), rules);
-            return "已是最新版本 " + release.tag;
-          }
+          GeoRelease release = GeoRelease.latest(transfer);
+          result = prepare(c, rules, automatic, transfer, current, release, first ? 2 : 3);
+        } catch (IOException error) {
+          String code = transfer.reason(error);
+          if (!first || !transfer.canFallback(code)) throw error;
+          checkCancelled();
+          transfer.log(code);
+          transfer.stage("version", "snapshot", "正在切换到备用快照…");
+          transfer.log("geo_source_fallback");
+          result = prepare(c, rules, false, transfer, current, new GeoRelease(), 3);
+        }
+        transfer.log("geo_success");
+        return result;
+      } catch (Exception error) {
+        String reason = transfer.reason(error);
+        transfer.log(reason);
+        throw new IOException(reason, error);
+      } finally {
+        activeTransfer = null;
+        transfer.close();
+      }
+    }
+  }
+
+  private static volatile GeoTransfer activeTransfer;
+
+  static void cancel(Thread worker) {
+    if (worker == null) return;
+    worker.interrupt();
+    GeoTransfer transfer = activeTransfer;
+    if (transfer != null && transfer.owner == worker) transfer.cancel();
+  }
+
+  private static String prepare(Context c, String rules, boolean automatic, GeoTransfer transfer,
+      String current, GeoRelease release, int attempts) throws Exception {
+    Progress progress = transfer.progress;
+    if (!BUILTIN.equals(current) && !LEGACY.equals(current)
+        && release.tag.compareTo(label(current)) < 0) throw new IOException("geo_downgrade");
+    File old = dir(c, current);
+    String[] sums = null;
+    if (!BUILTIN.equals(current)) {
+      try {
+        sums = hashes(old);
+        if (release.tag.equals(label(current)) && Arrays.equals(sums, release.hashes)) {
+          validate(source(c, current), rules);
+          return "已是最新版本 " + release.tag;
+        }
+      } catch (IOException damaged) {
+        checkCancelled();
+      }
+    }
+    String key = release.tag + "-" + UUID.randomUUID();
+    File target = dir(c, key);
+    transfer.stage("storage", "local", "正在准备文件…");
+    File tmp = dir(c, release.snapshot() ? "snapshot" : "pending");
+    if (!tmp.isDirectory() && !tmp.mkdir()) throw new IOException("geo_storage");
+    for (int i = 0; i < FILES.length; i++) {
+      File out = new File(tmp, FILES[i]);
+      if (sums != null && release.hashes[i].equals(sums[i])) {
+        try (InputStream in = new FileInputStream(new File(old, FILES[i]));
+            FileOutputStream copy = new FileOutputStream(out)) {
+          progress.show("正在校验本地 " + FILES[i], 0, 0);
+          verify(in, copy, sums[i]);
+          copy.getFD().sync();
+          new File(out.getPath() + ".resume").delete();
+          continue;
         } catch (IOException damaged) {
           checkCancelled();
         }
       }
-      String key = release.tag + "-" + UUID.randomUUID();
-      File target = dir(c, key);
-      File tmp = dir(c, "pending");
-      remove(tmp);
-      if (!tmp.mkdir()) throw new IOException("geo_storage");
-      try {
-        for (int i = 0; i < FILES.length; i++) {
-          File out = new File(tmp, FILES[i]);
-          if (sums != null && release.hashes[i].equals(sums[i])) {
-            try (InputStream in = new FileInputStream(new File(old, FILES[i]));
-                FileOutputStream copy = new FileOutputStream(out)) {
-              verify(in, copy, sums[i]);
-              copy.getFD().sync();
-              continue;
-            } catch (IOException damaged) {
-              checkCancelled();
-            }
+      if (release.snapshot() && !out.exists()) {
+        File cached = new File(dir(c, "pending"), FILES[i]);
+        if (cached.isFile()) {
+          try (InputStream in = new FileInputStream(cached)) {
+            verify(in, null, release.hashes[i]);
+            cached.renameTo(out);
+          } catch (IOException ignored) {
+            checkCancelled();
           }
-          release.download(out, i);
         }
-        try (FileOutputStream raw = new FileOutputStream(new File(tmp, "hashes"));
-            DataOutputStream out = new DataOutputStream(raw)) {
-          for (String sum : release.hashes) out.writeUTF(sum);
-          raw.getFD().sync();
-        }
-        validate(files(tmp, buildIndex(tmp)), rules);
-        String previous = current;
-        try {
-          validate(source(c, current), rules);
-        } catch (Exception invalid) {
-          previous = prefs(c).getString("previous", null);
-        }
-        synchronized (GeoDownload.class) {
-          checkCancelled();
-          if (!current.equals(selected(c)) || (automatic && !prefs(c).getBoolean("auto", false)))
-            throw new IOException("geo_update_cancelled");
-          if (!tmp.renameTo(target)) throw new IOException("geo_storage");
-          if (!prefs(c).edit().putString("selected", key).putString("previous", previous).commit())
-            throw new IOException("geo_storage");
-          prune(c, key, previous);
-        }
-        return "已更新至 " + release.tag + "，下次连接生效";
-      } finally {
-        remove(tmp);
       }
+      transfer.download(release, out, i, attempts);
     }
+    transfer.stage("storage", "local", "正在保存校验信息…");
+    try (FileOutputStream raw = new FileOutputStream(new File(tmp, "hashes"));
+        DataOutputStream out = new DataOutputStream(raw)) {
+      for (String sum : release.hashes) out.writeUTF(sum);
+      raw.getFD().sync();
+    }
+    transfer.stage("index", "local", "正在生成路由索引…");
+    byte[] index = buildIndex(tmp);
+    transfer.stage("rules", "local", "正在验证路由规则…");
+    validate(files(tmp, index), rules);
+    String previous = current;
+    try {
+      validate(source(c, current), rules);
+    } catch (Exception invalid) {
+      previous = prefs(c).getString("previous", null);
+    }
+    transfer.stage("storage", "local", "正在保存已验证的版本…");
+    synchronized (GeoDownload.class) {
+      checkCancelled();
+      if (!current.equals(selected(c)) || (automatic && !prefs(c).getBoolean("auto", false)))
+        throw new IOException("geo_update_cancelled");
+      if (!tmp.renameTo(target)) throw new IOException("geo_storage");
+      if (!prefs(c).edit().putString("selected", key).putString("previous", previous).commit())
+        throw new IOException("geo_storage");
+      prune(c, key, previous);
+      remove(dir(c, release.snapshot() ? "pending" : "snapshot"));
+    }
+    return "已更新至 " + release.tag + "，下次连接生效";
   }
 
   static String rollback(Context c, String rules) throws Exception {
@@ -230,7 +305,10 @@ final class GeoDownload {
   }
 
   private static void remove(File dir) {
-    for (String f : FILES) new File(dir, f).delete();
+    for (String f : FILES) {
+      new File(dir, f).delete();
+      new File(dir, f + ".resume").delete();
+    }
     new File(dir, "hashes").delete();
     dir.delete();
   }
@@ -246,7 +324,13 @@ final class GeoDownload {
       if (n == 0 || total > MAX_FILE || System.nanoTime() - started > 180000000000L)
         throw new IOException("geo_transfer");
       digest.update(buf, 0, n);
-      if (out != null) out.write(buf, 0, n);
+      if (out != null) {
+        try {
+          out.write(buf, 0, n);
+        } catch (IOException error) {
+          throw new IOException("geo_storage", error);
+        }
+      }
     }
     byte[] bytes = digest.digest();
     for (int j = 0; j < bytes.length; j++)

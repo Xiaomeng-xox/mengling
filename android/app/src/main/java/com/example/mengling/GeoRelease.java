@@ -1,9 +1,7 @@
 package com.example.mengling;
 
 import java.io.*;
-import java.net.URL;
 import java.util.Locale;
-import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -11,21 +9,35 @@ import org.json.JSONObject;
 final class GeoRelease {
   private static final String REPO = "Loyalsoldier/v2ray-rules-dat";
   private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
-  private final String base;
+  static final String CDN = "https://cdn.jsdelivr.net/gh/" + REPO + "@";
+  private static final String SNAPSHOT = "4db4dacc2a4c020df2de73dab9e4cbc0fc60288e";
+  final String base;
+  final long[] sizes = new long[2];
+
+  // Only for a first installation when the release service is unreachable.
+  GeoRelease() {
+    tag = "202612290344";
+    base = CDN + SNAPSHOT + "/";
+    hashes[0] = "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc";
+    hashes[1] = "ec84273c9e8512618f0d0afd3b582034b35748b64d903990ba48eb7e9af694dd";
+  }
+
   final String tag;
   final String[] hashes = new String[2];
 
-  private GeoRelease(JSONObject json) throws Exception {
+  private GeoRelease(JSONObject json, GeoTransfer transfer) throws Exception {
     tag = json.getString("tag_name");
     if (!tag.matches("[0-9]{12}") || json.getBoolean("draft") || json.getBoolean("prerelease"))
       throw new IOException("geo_release");
     base = "https://github.com/" + REPO + "/releases/download/" + tag + "/";
+    transfer.stage("manifest", "github", "正在获取校验信息…");
     JSONArray assets = json.getJSONArray("assets");
     for (int i = 0; i < hashes.length; i++) {
       String file = GeoDownload.FILES[i];
       JSONObject data = asset(assets, file);
+      sizes[i] = data.optLong("size", 0);
       asset(assets, file + ".sha256sum");
-      String[] sum = read(base + file + ".sha256sum", 512).trim().split("\\s+");
+      String[] sum = transfer.read(base + file + ".sha256sum", 512).trim().split("\\s+");
       if (sum.length != 2 || !sum[0].matches("[0-9a-fA-F]{64}")
           || !(file.equals(sum[1]) || ("*" + file).equals(sum[1])))
         throw new IOException("geo_manifest");
@@ -44,69 +56,37 @@ final class GeoRelease {
     throw new IOException("geo_incomplete");
   }
 
-  static GeoRelease latest() throws Exception {
-    return new GeoRelease(new JSONObject(read(API, 512 * 1024)));
+  static GeoRelease latest(GeoTransfer transfer) throws Exception {
+    transfer.stage("version", "github", "正在检查最新版本…");
+    return new GeoRelease(new JSONObject(transfer.read(API, 512 * 1024)), transfer);
   }
 
-  private static HttpsURLConnection open(String address, int limit) throws IOException {
-    URL url = new URL(address);
-    for (int step = 0; step < 5; step++) {
-      GeoDownload.checkCancelled();
-      String host = url.getHost();
-      if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null
-          || (url.getPort() != -1 && url.getPort() != 443)
-          || !("api.github.com".equals(host) || "github.com".equals(host)
-              || "release-assets.githubusercontent.com".equals(host)
-              || "objects.githubusercontent.com".equals(host)))
-        throw new IOException("geo_redirect");
-      HttpsURLConnection c = (HttpsURLConnection) url.openConnection();
-      c.setInstanceFollowRedirects(false);
-      c.setUseCaches(false);
-      c.setConnectTimeout(15000);
-      c.setReadTimeout(30000);
-      c.setRequestProperty("User-Agent", "MengLing-Geo");
-      c.setRequestProperty("Accept-Encoding", "identity");
-      boolean ok = false;
-      try {
-        int code = c.getResponseCode();
-        if (code == 200 && c.getContentLengthLong() <= limit) {
-          ok = true;
-          return c;
-        }
-        String location = c.getHeaderField("Location");
-        if (location == null || (code != 301 && code != 302 && code != 303
-            && code != 307 && code != 308)) throw new IOException("geo_http");
-        url = new URL(url, location);
-      } finally {
-        if (!ok) c.disconnect();
-      }
-    }
-    throw new IOException("geo_redirect");
+  boolean snapshot() {
+    return base.startsWith(CDN);
   }
 
-  private static String read(String address, int limit) throws IOException {
-    HttpsURLConnection c = open(address, limit);
-    try (InputStream in = c.getInputStream()) {
-      ByteArrayOutputStream out = new ByteArrayOutputStream();
-      byte[] buffer = new byte[4096];
-      for (int n; (n = in.read(buffer)) != -1; ) {
-        GeoDownload.checkCancelled();
-        if (n == 0 || out.size() + n > limit) throw new IOException("geo_manifest");
-        out.write(buffer, 0, n);
-      }
-      return out.toString("UTF-8");
-    } finally {
-      c.disconnect();
-    }
-  }
-
-  void download(File target, int i) throws Exception {
-    HttpsURLConnection c = open(base + GeoDownload.FILES[i], GeoDownload.MAX_FILE);
-    try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(target)) {
-      GeoDownload.verify(in, out, hashes[i]);
-      out.getFD().sync();
-    } finally {
-      c.disconnect();
+  static String failure(Exception error) {
+    String code = String.valueOf(error.getMessage());
+    if ("geo_http_429".equals(code)) return "下载请求过于频繁，请稍后重试";
+    if ("geo_http_403".equals(code)) return "下载服务拒绝访问（HTTP 403）";
+    if (code.matches("geo_http_[0-9]{3}")) return "下载服务返回 HTTP " + code.substring(9);
+    switch (code) {
+      case "geo_dns_failed": return "域名解析失败，请检查 DNS";
+      case "geo_connect_failed": return "无法连接下载服务";
+      case "geo_connect_timeout": return "连接下载服务超时";
+      case "geo_transfer_timeout": return "文件传输超时";
+      case "geo_read_timeout": return "等待服务器响应超时";
+      case "geo_tls_failed": return "安全连接失败，请检查网络和系统时间";
+      case "geo_storage_failed": return "保存失败，请检查可用空间";
+      case "geo_checksum_failed": return "文件校验失败";
+      case "geo_index_failed": return "路由索引生成失败";
+      case "geo_rules_failed": return "请检查路由规则和分组";
+      case "geo_range_failed": return "服务器返回的文件范围或长度不符";
+      case "geo_manifest_failed": return "无法获取有效的版本或校验信息";
+      case "geo_redirect_failed": return "下载地址未通过检查";
+      case "geo_downgrade": return "已拒绝旧版本";
+      case "geo_cancelled": return "已取消下载";
+      default: return "文件传输中断，请检查网络后重试";
     }
   }
 }

@@ -45,7 +45,8 @@ public final class GeoUpdateJob extends JobService {
           String rules = Routing.savedRules(getSharedPreferences("ml_ui_nodes", MODE_PRIVATE));
           GeoDownload.update(GeoUpdateJob.this, rules, true);
         } catch (Exception error) {
-          Diagnostics.event("vpn", "route_preflight", "geo_update_failed", -1);
+          if (!(error instanceof java.io.IOException))
+            Diagnostics.event("vpn", "route_preflight", "geo_update_failed", -1);
         } finally {
           new android.os.Handler(getMainLooper()).post(new Runnable() {
             public void run() {
@@ -64,7 +65,7 @@ public final class GeoUpdateJob extends JobService {
   @Override public boolean onStopJob(JobParameters params) {
     Thread task = worker;
     worker = null;
-    if (task != null) task.interrupt();
+    GeoDownload.cancel(task);
     return false;
   }
 }
