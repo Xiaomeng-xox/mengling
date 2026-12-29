@@ -11,6 +11,7 @@ final class GeoRelease {
   private static final String API = "https://api.github.com/repos/" + REPO + "/releases/latest";
   static final String CDN = "https://cdn.jsdelivr.net/gh/" + REPO + "@";
   private static final String SNAPSHOT = "4db4dacc2a4c020df2de73dab9e4cbc0fc60288e";
+  static final String RAW = "https://raw.githubusercontent.com/" + REPO + "/" + SNAPSHOT + "/";
   final String base;
   final long[] sizes = new long[2];
 
@@ -71,6 +72,8 @@ final class GeoRelease {
     if ("geo_http_403".equals(code)) return "下载服务拒绝访问（HTTP 403）";
     if (code.matches("geo_http_[0-9]{3}")) return "下载服务返回 HTTP " + code.substring(9);
     switch (code) {
+      case "geo_offline": return "网络尚未恢复，请联网后重试";
+      case "geo_attempts_exhausted": return "已达到本次下载的尝试上限";
       case "geo_dns_failed": return "域名解析失败，请检查 DNS";
       case "geo_connect_failed": return "无法连接下载服务";
       case "geo_connect_timeout": return "连接下载服务超时";

@@ -26,6 +26,8 @@ final class GeoTransfer extends EventListener {
   private String phase = "version", source = "github";
   private long mark = started, deadline;
   private int bytes;
+  private static final int MAX_ATTEMPTS = 4;
+  private final java.util.Map<String, Long> retryAt = new java.util.HashMap<String, Long>();
   private final int[] requests = new int[2];
   private final long[] remaining = {300000000000L, 300000000000L};
 
@@ -53,7 +55,7 @@ final class GeoTransfer extends EventListener {
 
   private void check() throws IOException {
     GeoDownload.checkCancelled();
-    if (cancelled) throw new InterruptedIOException("geo_cancelled");
+    if (cancelled || owner.isInterrupted()) throw new InterruptedIOException("geo_cancelled");
     if (deadline != 0 && System.nanoTime() >= deadline) throw new IOException("geo_transfer_timeout");
   }
 
@@ -83,6 +85,7 @@ final class GeoTransfer extends EventListener {
       }
     }
     check();
+    if ("offline".equals(network())) throw new IOException("geo_offline");
   }
 
   void stage(String name, String origin, String title) {
@@ -100,7 +103,7 @@ final class GeoTransfer extends EventListener {
 
   boolean canFallback(String code) {
     if (!phase.matches("version|manifest|geoip|geosite")) return false;
-    return code.matches("geo_(dns_failed|connect_failed|connect_timeout|read_timeout|transfer_timeout|transfer_failed|http_[0-9]{3}|range_failed)");
+    return code.matches("geo_(dns_failed|connect_failed|connect_timeout|read_timeout|transfer_failed|http_[0-9]{3}|range_failed)");
   }
 
   String reason(Exception e) {
@@ -112,7 +115,7 @@ final class GeoTransfer extends EventListener {
     String code = String.valueOf(e.getMessage());
     if (code.matches("geo_(http_[0-9]{3}|dns_failed|connect_failed|tls_failed|checksum_failed|"
         + "storage_failed|redirect_failed|range_failed|transfer_failed|connect_timeout|"
-        + "read_timeout|transfer_timeout|cancelled)"))
+        + "read_timeout|transfer_timeout|cancelled|offline|attempts_exhausted)"))
       return code;
     if ("geo_checksum".equals(code) || "geo_digest".equals(code)) return "geo_checksum_failed";
     if ("geo_storage".equals(code) || "storage".equals(phase)) return "geo_storage_failed";
@@ -130,15 +133,16 @@ final class GeoTransfer extends EventListener {
 
   private Response open(String address, long offset, String etag) throws IOException {
     URL url = new URL(address);
-    boolean cdn = "cdn.jsdelivr.net".equals(url.getHost());
+    String initial = url.getHost();
+    boolean fixedHost = "cdn.jsdelivr.net".equals(initial) || "raw.githubusercontent.com".equals(initial);
     for (int step = 0; step < 5; step++) {
       check();
       String host = url.getHost();
-      boolean allowed = cdn ? "cdn.jsdelivr.net".equals(host) :
+      boolean allowed = fixedHost ? initial.equals(host) :
           "api.github.com".equals(host) || "github.com".equals(host)
           || "release-assets.githubusercontent.com".equals(host)
           || "objects.githubusercontent.com".equals(host);
-      if (!allowed || !"https".equals(url.getProtocol()) || url.getUserInfo() != null
+      if (!allowed || url.getRef() != null || !"https".equals(url.getProtocol()) || url.getUserInfo() != null
           || (url.getPort() != -1 && url.getPort() != 443) || url.toString().contains("\\"))
         throw new IOException("geo_redirect");
       Request.Builder request = new Request.Builder().url(url).header("User-Agent", "MengLing-Geo")
@@ -148,10 +152,18 @@ final class GeoTransfer extends EventListener {
       Call call = client.newCall(request.build());
       current = call;
       check();
-      call.timeout().timeout(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+      long budget = deadline - System.nanoTime();
+      if (budget <= 0) throw new IOException("geo_transfer_timeout");
+      call.timeout().timeout(budget, TimeUnit.NANOSECONDS);
       Response response = call.execute();
       int code = response.code();
       if (code == 200 || (code == 206 && offset > 0)) return response;
+      if (code == 429) {
+        try (Response limited = response) {
+          noteRateLimit(initial, limited);
+        }
+        throw new IOException("geo_http_429");
+      }
       String location = response.header("Location");
       response.close();
       if (location == null || (code != 301 && code != 302 && code != 303
@@ -159,6 +171,23 @@ final class GeoTransfer extends EventListener {
       url = new URL(url, location);
     }
     throw new IOException("geo_redirect");
+  }
+
+  private void noteRateLimit(String host, Response response) {
+    String value = response.header("Retry-After", "").trim();
+    long delay = 30000;
+    if (value.matches("[0-9]{1,12}")) {
+      delay = TimeUnit.SECONDS.toMillis(Long.parseLong(value));
+    } else {
+      java.util.Date date = response.headers().getDate("Retry-After");
+      if (date != null) delay = Math.max(0, date.getTime() - System.currentTimeMillis());
+    }
+    retryAt.put(host, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(delay, 86400000L)));
+  }
+
+  private boolean limited(String address) throws MalformedURLException {
+    Long until = retryAt.get(new URL(address).getHost());
+    return until != null && until - System.nanoTime() > 0;
   }
 
   String read(String address, int limit) throws IOException {
@@ -170,7 +199,7 @@ final class GeoTransfer extends EventListener {
       byte[] buffer = new byte[4096];
       for (int n; (n = in.read(buffer)) != -1; ) {
         check();
-        if (n == 0 || out.size() + n > limit) throw new IOException("geo_manifest");
+        if (n == 0 || (long) out.size() + n > limit) throw new IOException("geo_manifest");
         out.write(buffer, 0, n);
         bytes = out.size();
       }
@@ -182,6 +211,7 @@ final class GeoTransfer extends EventListener {
   }
 
   void close() {
+    cancel();
     client.connectionPool().evictAll();
   }
 
@@ -208,14 +238,16 @@ final class GeoTransfer extends EventListener {
     }
   }
 
-  void download(GeoRelease release, File target, int i, int attempts) throws Exception {
+  void download(GeoRelease release, File target, int i, boolean reserveSnapshot) throws Exception {
     String file = GeoDownload.FILES[i];
     String name = i == 0 ? "geoip" : "geosite";
     String label = i == 0 ? "1/2  GeoIP" : "2/2  GeoSite";
     String hash = release.hashes[i];
     File meta = new File(target.getPath() + ".resume");
     String identity = release.tag + ":" + hash;
-    if (target.isFile()) {
+    check();
+    long expectedSize = release.sizes[i];
+    if (target.isFile() && (expectedSize <= 0 || target.length() == expectedSize)) {
       stage(name, "local", "正在校验缓存 · " + label);
       try (InputStream in = new FileInputStream(target)) {
         GeoDownload.verify(in, null, hash);
@@ -227,26 +259,35 @@ final class GeoTransfer extends EventListener {
         check();
       }
     }
-    if (release.snapshot()) attempts = Math.min(attempts, 3 - requests[i]);
-    if (attempts <= 0) throw new IOException("geo_transfer_timeout");
-    // Retry the origin that issued the saved validator before replacing a partial file.
-    boolean startOnMirror = !release.snapshot() && target.length() > 0
-        && validator(meta, identity + ":jsdelivr") != null;
-    boolean retryPartial = false;
+    int attempts = MAX_ATTEMPTS - requests[i] - (reserveSnapshot ? 1 : 0);
+    if (attempts <= 0) throw new IOException("geo_attempts_exhausted");
+    boolean snapshot = release.snapshot();
+    String primary = snapshot ? "snapshot" : "github";
+    String secondary = snapshot ? "raw" : "jsdelivr";
+    String backup = snapshot ? GeoRelease.RAW : GeoRelease.CDN + "release/";
+    boolean alternate = snapshot && requests[i] > 0;
+    if (target.length() > 0) {
+      if (validator(meta, identity + ":" + primary) != null) alternate = false;
+      else if (validator(meta, identity + ":" + secondary) != null) alternate = true;
+    }
+    String last = null;
+    boolean retriedPartial = false;
     for (int attempt = 0; attempt < attempts; attempt++) {
       check();
-      if (requests[i] >= 3 || remaining[i] <= 0) throw new IOException("geo_transfer_timeout");
-      waitForNetwork();
-      boolean alternate = attempt == (retryPartial ? 2 : 1);
-      boolean mirror = !release.snapshot() && (startOnMirror != alternate);
-      String origin = release.snapshot() ? "snapshot" : mirror ? "jsdelivr" : "github";
-      String title = label + " · " + (release.snapshot() ? "备用快照 " + release.tag :
-          mirror ? "jsDelivr" : "GitHub") + (attempt > 0 ? " · 重试 " + attempt : "");
-      stage(name, origin, title);
-      if (attempt > 0) {
-        log(release.snapshot() || (retryPartial && attempt == 1) ? "geo_retry" : "geo_source_fallback");
+      if (remaining[i] <= 0) throw new IOException("geo_transfer_timeout");
+      if (limited(alternate ? backup : release.base)) {
+        alternate = !alternate;
+        if (limited(alternate ? backup : release.base)) throw new IOException("geo_http_429");
       }
-      String address = (mirror ? GeoRelease.CDN + "release/" : release.base) + file;
+      String origin = alternate ? secondary : primary;
+      String provider = snapshot ? (alternate ? "GitHub Raw" : "jsDelivr") + " 快照 " + release.tag
+          : alternate ? "jsDelivr" : "GitHub";
+      String title = label + " · " + provider + (attempt > 0 ? " · 重试 " + attempt : "");
+      stage(name, origin, title);
+      if (last != null) log(last.equals(origin) ? "geo_retry" : "geo_source_fallback");
+      last = origin;
+      waitForNetwork();
+      String address = (alternate ? backup : release.base) + file;
       String key = identity + ":" + origin;
       String tag = validator(meta, key);
       long offset = tag == null ? 0 : target.length();
@@ -302,10 +343,18 @@ final class GeoTransfer extends EventListener {
             || error instanceof SSLException
             || "geo_redirect_failed".equals(code) || "geo_storage_failed".equals(code))
           throw new IOException(code, error);
-        if (attempt == 0 && attempts == 3 && target.length() > 0
-            && validator(meta, key) != null) retryPartial = true;
+        boolean partial = !retriedPartial && bytes > 0 && target.length() > 0
+            && validator(meta, key) != null && (code.equals("geo_transfer_failed")
+                || code.equals("geo_read_timeout") || code.equals("geo_connect_failed"));
+        // Leave both snapshot paths available when both live sources failed without progress.
+        if (reserveSnapshot && attempt == 1 && !retriedPartial && !partial && canFallback(code))
+          throw new IOException(code, error);
+        if (partial) {
+          retriedPartial = true;
+        } else {
+          alternate = !alternate;
+        }
         log(code);
-        client.connectionPool().evictAll();
       } finally {
         current = null;
         remaining[i] -= System.nanoTime() - begin;
@@ -320,7 +369,7 @@ final class GeoTransfer extends EventListener {
     progress.show(title, bytes, size);
     for (int n; (n = in.read(buffer)) != -1; ) {
       check();
-      if (n == 0 || bytes + n > GeoDownload.MAX_FILE || (size > 0 && bytes + n > size))
+      if (n == 0 || (long) bytes + n > GeoDownload.MAX_FILE || (size >= 0 && (long) bytes + n > size))
         throw new IOException("geo_range");
       try {
         out.write(buffer, 0, n);

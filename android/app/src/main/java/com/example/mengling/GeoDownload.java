@@ -164,7 +164,7 @@ final class GeoDownload {
         String result;
         try {
           GeoRelease release = GeoRelease.latest(transfer);
-          result = prepare(c, rules, automatic, transfer, current, release, first ? 2 : 3);
+          result = prepare(c, rules, automatic, transfer, current, release, first);
         } catch (IOException error) {
           String code = transfer.reason(error);
           if (!first || !transfer.canFallback(code)) throw error;
@@ -172,7 +172,7 @@ final class GeoDownload {
           transfer.log(code);
           transfer.stage("version", "snapshot", "正在切换到备用快照…");
           transfer.log("geo_source_fallback");
-          result = prepare(c, rules, false, transfer, current, new GeoRelease(), 3);
+          result = prepare(c, rules, false, transfer, current, new GeoRelease(), false);
         }
         transfer.log("geo_success");
         return result;
@@ -197,7 +197,7 @@ final class GeoDownload {
   }
 
   private static String prepare(Context c, String rules, boolean automatic, GeoTransfer transfer,
-      String current, GeoRelease release, int attempts) throws Exception {
+      String current, GeoRelease release, boolean reserveSnapshot) throws Exception {
     Progress progress = transfer.progress;
     if (!BUILTIN.equals(current) && !LEGACY.equals(current)
         && release.tag.compareTo(label(current)) < 0) throw new IOException("geo_downgrade");
@@ -235,7 +235,7 @@ final class GeoDownload {
       }
       if (release.snapshot() && !out.exists()) {
         File cached = new File(dir(c, "pending"), FILES[i]);
-        if (cached.isFile()) {
+        if (cached.isFile() && !new File(cached.getPath() + ".resume").exists()) {
           try (InputStream in = new FileInputStream(cached)) {
             verify(in, null, release.hashes[i]);
             cached.renameTo(out);
@@ -244,7 +244,7 @@ final class GeoDownload {
           }
         }
       }
-      transfer.download(release, out, i, attempts);
+      transfer.download(release, out, i, reserveSnapshot);
     }
     transfer.stage("storage", "local", "正在保存校验信息…");
     try (FileOutputStream raw = new FileOutputStream(new File(tmp, "hashes"));
