@@ -56,6 +56,10 @@ public final class MainActivity extends Activity {
     return Math.round(n * getResources().getDisplayMetrics().density);
   }
 
+  private static final int MAX_LINK_LENGTH = 4096;
+  // 每个 UTF-16 代码单元最多占 3 个 UTF-8 字节，另留出换行空间。
+  private static final int MAX_IMPORT_LENGTH = MAX_LINK_LENGTH * 4 + 1024;
+
   private static final class Node {
     final String raw, host, name, query, searchKey;
     final String id;
@@ -68,7 +72,7 @@ public final class MainActivity extends Activity {
 
     Node(String s, String identity) throws Exception {
       id = identity;
-      if (s.length() > 4096 || !s.equals(s.trim()))
+      if (s.length() > MAX_LINK_LENGTH || !s.equals(s.trim()))
         throw new IllegalArgumentException();
       URI u = new URI(s);
       if (!"ml".equalsIgnoreCase(u.getScheme())
@@ -3097,13 +3101,48 @@ public final class MainActivity extends Activity {
     return new MengDialog.Builder(this, appearance.currentAccent(), motionEnabled);
   }
 
+  private static String encodeNodeLink(String raw) {
+    return android.util.Base64.encodeToString(
+        raw.getBytes(java.nio.charset.StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+  }
+
+  private static String decodeNodeLink(String input) throws java.nio.charset.CharacterCodingException {
+    if (input.length() > MAX_IMPORT_LENGTH) throw new IllegalArgumentException();
+    String text = input.trim();
+    if (text.regionMatches(true, 0, "ml://", 0, 5)) return text;
+
+    String encoded = text.replaceAll("[ \\t\\r\\n]", "");
+    boolean urlSafe = encoded.indexOf('-') >= 0 || encoded.indexOf('_') >= 0;
+    if (urlSafe) {
+      if (encoded.indexOf('+') >= 0 || encoded.indexOf('/') >= 0)
+        throw new IllegalArgumentException();
+      encoded = encoded.replace('-', '+').replace('_', '/');
+    }
+    if (encoded.isEmpty() || encoded.length() > MAX_LINK_LENGTH * 4)
+      throw new IllegalArgumentException();
+
+    // Android 解码器会跳过部分非法字符，回编码比对以拒绝损坏的输入。
+    byte[] bytes = android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP);
+    int flags = android.util.Base64.NO_WRAP;
+    if (encoded.indexOf('=') < 0) flags |= android.util.Base64.NO_PADDING;
+    if (!encoded.equals(android.util.Base64.encodeToString(bytes, flags)))
+      throw new IllegalArgumentException();
+    return java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+        .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+  }
+
   private void importDialog() {
     final EditText input = new EditText(this);
     input.setSaveEnabled(false);
-    input.setHint("ml://example.com:443#节点名称");
-    input.setSingleLine(true);
-    input.setFilters(
-        new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});
+    input.setHint("粘贴 ml:// 链接或 Base64 节点配置");
+    input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+        | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+    input.setMaxLines(4);
+    // 额外保留一个字符，让超长粘贴在解析前失败，避免导入被截断的配置。
+    input.setFilters(new android.text.InputFilter[]{
+        new android.text.InputFilter.LengthFilter(MAX_IMPORT_LENGTH + 1)
+    });
     LinearLayout box = column();
     box.addView(input);
     Button paste = button("从剪贴板粘贴", false);
@@ -3115,7 +3154,9 @@ public final class MainActivity extends Activity {
               ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
               ClipData data = cm == null ? null : cm.getPrimaryClip();
               CharSequence s = data == null || data.getItemCount() == 0 ? null : data.getItemAt(0).getText();
-              if (s != null && s.length() <= 4096)
+              if (s != null && s.length() > MAX_IMPORT_LENGTH)
+                input.setError("节点配置过长");
+              else if (s != null && s.length() > 0)
                 input.setText(s);
               else
                 input.setError("剪贴板没有有效文本");
@@ -3136,7 +3177,7 @@ public final class MainActivity extends Activity {
             new View.OnClickListener() {
               public void onClick(View v) {
                 try {
-                  Node n = new Node(input.getText().toString().trim());
+                  Node n = new Node(decodeNodeLink(input.getText().toString()));
                   n.validateImport();
                   for (Node old : nodes)
                     if (old.raw.equals(n.raw)) {
@@ -3154,39 +3195,45 @@ public final class MainActivity extends Activity {
                   refresh();
                   d.dismiss();
                 } catch (Exception e) {
-                  input.setError("请检查 ml:// 地址、端口和授权 ID 格式");
+                  input.setError("请检查单条 ml:// 链接或 Base64 配置、端口和授权 ID");
                 }
               }
             });
   }
 
-  private String privacyLink(Node n) {
-    int q = n.raw.indexOf('?'), hash = n.raw.indexOf('#');
-    if (q < 0 || (hash >= 0 && hash < q))
-      return n.raw;
-    return n.raw.substring(0, q) + (hash < 0 ? "" : n.raw.substring(hash));
-  }
-
   private void shareNode(final Node n) {
     dialogBuilder()
-        .setTitle("导出分享")
-        .setMessage("已移除查询参数。分享内容仍含地址和名称，接收方可能需要补全配置。仅分享给可信对象。")
+        .setTitle("分享节点")
+        .setMessage("完整分享会保留全部参数，可能包含授权 ID 和服务器地址。"
+            + "Base64 只是编码，任何收到文本的人都能解码。请仅发给可信对象。"
+            + "\n\n仅地址只发送主机和端口，不含参数和名称。")
         .setNegativeButton("取消", null)
-        .setPositiveButton(
-            "分享",
+        .setNeutralButton(
+            "仅地址",
             new android.content.DialogInterface.OnClickListener() {
               public void onClick(android.content.DialogInterface d, int w) {
-                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_SEND);
-                intent.setType("text/plain");
-                intent.putExtra(android.content.Intent.EXTRA_TEXT, privacyLink(n));
-                try {
-                  startActivity(android.content.Intent.createChooser(intent, "分享节点"));
-                } catch (RuntimeException e) {
-                  Toast.makeText(MainActivity.this, "暂时无法分享", Toast.LENGTH_SHORT).show();
-                }
+                sendNodeText("ml://" + n.host + ":" + n.port);
+              }
+            })
+        .setPositiveButton(
+            "完整分享",
+            new android.content.DialogInterface.OnClickListener() {
+              public void onClick(android.content.DialogInterface d, int w) {
+                sendNodeText(encodeNodeLink(n.raw));
               }
             })
         .show();
+  }
+
+  private void sendNodeText(String text) {
+    Intent intent = new Intent(Intent.ACTION_SEND);
+    intent.setType("text/plain");
+    intent.putExtra(Intent.EXTRA_TEXT, text);
+    try {
+      startActivity(Intent.createChooser(intent, "分享节点"));
+    } catch (RuntimeException e) {
+      Toast.makeText(this, "暂时无法分享", Toast.LENGTH_SHORT).show();
+    }
   }
 
   private UrlJob urlJob;
