@@ -13,10 +13,23 @@ final class GeoRelease {
   private static final String SNAPSHOT = "4db4dacc2a4c020df2de73dab9e4cbc0fc60288e";
   static final String RAW = "https://raw.githubusercontent.com/" + REPO + "/" + SNAPSHOT + "/";
   final String base;
+  final int provider;
+  final String[] direct = new String[2];
+
+  GeoRelease(int provider) {
+    this.provider = provider;
+    tag = new java.text.SimpleDateFormat("yyyyMMddHHmm", Locale.ROOT).format(new java.util.Date());
+    base = "https://raw.githubusercontent.com/" + GeoOrigin.NAMES[provider] + "/release/";
+  }
+
+  String mirror() {
+    return snapshot() ? RAW : "https://cdn.jsdelivr.net/gh/" + GeoOrigin.NAMES[provider] + "@release/";
+  }
   final long[] sizes = new long[2];
 
   // Only for a first installation when the release service is unreachable.
   GeoRelease() {
+    provider = 0;
     tag = "202612290344";
     base = CDN + SNAPSHOT + "/";
     hashes[0] = "ee2eef2e340ee28729eb2a81929e20fc4662a98151f893f1a04bf4b275606ffc";
@@ -27,6 +40,7 @@ final class GeoRelease {
   final String[] hashes = new String[2];
 
   private GeoRelease(JSONObject json, GeoTransfer transfer) throws Exception {
+    provider = 0;
     tag = json.getString("tag_name");
     if (!tag.matches("[0-9]{12}") || json.getBoolean("draft") || json.getBoolean("prerelease"))
       throw new IOException("geo_release");
@@ -72,6 +86,10 @@ final class GeoRelease {
     if ("geo_http_403".equals(code)) return "下载服务拒绝访问（HTTP 403）";
     if (code.matches("geo_http_[0-9]{3}")) return "下载服务返回 HTTP " + code.substring(9);
     switch (code) {
+      case "geo_url": return "请使用两个不同的 HTTPS 文件直链";
+      case "geo_digest": return "请填写 64 位十六进制 SHA-256 或留空";
+      case "geo_incompatible": return "缺少当前路由规则需要的分组，请检查来源和分流规则";
+      case "geo_import": return "无法读取这两个文件，请按 GeoIP、GeoSite 的顺序重新选择";
       case "geo_offline": return "网络尚未恢复，请联网后重试";
       case "geo_attempts_exhausted": return "已达到本次下载的尝试上限";
       case "geo_dns_failed": return "域名解析失败，请检查 DNS";
@@ -82,7 +100,7 @@ final class GeoRelease {
       case "geo_tls_failed": return "安全连接失败，请检查网络和系统时间";
       case "geo_storage_failed": return "保存失败，请检查可用空间";
       case "geo_checksum_failed": return "文件校验失败";
-      case "geo_index_failed": return "路由索引生成失败";
+      case "geo_index_failed": return "无法建立索引，请检查两份文件的格式和顺序";
       case "geo_rules_failed": return "请检查路由规则和分组";
       case "geo_range_failed": return "服务器返回的文件范围或长度不符";
       case "geo_manifest_failed": return "无法获取有效的版本或校验信息";

@@ -14,8 +14,19 @@ final class GeoData {
   private static Source source, original;
   private static Map<String, Entry> index;
 
-  static synchronized void init(Source s) {
-    if (original == null) original = source = s;
+  static synchronized void init(final Source assets) {
+    if (original != null) return;
+    original = source = new Source() {
+      private byte[] bundledIndex;
+
+      public InputStream open(String name) throws IOException {
+        if (!"geo/index.tsv".equals(name)) return assets.open(name);
+        synchronized (this) {
+          if (bundledIndex == null) bundledIndex = GeoDownload.buildIndex(assets);
+          return new ByteArrayInputStream(bundledIndex);
+        }
+      }
+    };
   }
 
   static synchronized Source bundled() {

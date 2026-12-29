@@ -161,6 +161,7 @@ public final class MainActivity extends Activity {
     setTheme(R.style.AppTheme);
     super.onCreate(state);
     if (state != null) {
+      pendingGeoIp = state.getParcelable("ml_geo_ip");
       pendingVpnNode = state.getString("ml_permission_node");
       pendingVpnOrigin = state.getString("ml_permission_origin");
       pendingVpnAuthId = state.getString("ml_permission_auth");
@@ -1690,10 +1691,124 @@ public final class MainActivity extends Activity {
         }).show();
   }
 
-  private void showGeoSettings() {
+  private static final int PICK_GEOIP = 19112, PICK_GEOSITE = 19113;
+  private android.net.Uri pendingGeoIp;
+
+  private void pickGeo(int request) {
+    Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    try {
+      startActivityForResult(picker, request);
+    } catch (RuntimeException unavailable) {
+      pendingGeoIp = null;
+      Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_LONG).show();
+    }
+  }
+
+  private void beginGeoImport() {
+    pendingGeoIp = null;
+    dialogBuilder().setTitle("导入本地数据库")
+        .setMessage("请选择同一版本的两个 V2Ray 数据文件。先选 GeoIP，再选 GeoSite。只在本机读取，验证通过后关闭自动更新。")
+        .setNegativeButton("取消", null)
+        .setPositiveButton("选择 GeoIP", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface d, int which) {
+            pickGeo(PICK_GEOIP);
+          }
+        }).show();
+  }
+
+  private void geoPicked(int request, int result, Intent data) {
+    final android.net.Uri uri = data == null ? null : data.getData();
+    if (result != RESULT_OK || uri == null || !"content".equals(uri.getScheme())) {
+      pendingGeoIp = null;
+      return;
+    }
+    if (request == PICK_GEOIP) {
+      pendingGeoIp = uri;
+      dialogBuilder().setTitle("已选择 GeoIP").setMessage("接下来请选择配套的 GeoSite 文件。")
+          .setNegativeButton("取消", null)
+          .setPositiveButton("选择 GeoSite", new android.content.DialogInterface.OnClickListener() {
+            public void onClick(android.content.DialogInterface d, int which) {
+              pickGeo(PICK_GEOSITE);
+            }
+          }).show();
+      return;
+    }
+    android.net.Uri first = pendingGeoIp;
+    pendingGeoIp = null;
+    if (first == null || first.equals(uri)) {
+      Toast.makeText(this, "请重新选择两个不同的文件", Toast.LENGTH_LONG).show();
+      return;
+    }
+    showGeoSettings(new android.net.Uri[]{first, uri});
+  }
+
+  private void selectGeoSource() {
+    final GeoOrigin origin = GeoOrigin.get(this);
     final LinearLayout box = column();
-    settingNote(box, "Loyalsoldier · GitHub / jsDelivr",
-        "优先检查稳定版，首次获取版本失败时可使用备用快照。仅下载变化的文件，首次约 30 MB。校验后下次连接生效。");
+    final RadioGroup group = new RadioGroup(this);
+    group.setOrientation(LinearLayout.VERTICAL);
+    box.addView(group);
+    for (int i = 0; i <= GeoOrigin.CUSTOM; i++) {
+      RadioButton item = new RadioButton(this);
+      item.setId(View.generateViewId());
+      item.setText(GeoOrigin.NAMES[i]);
+      item.setMinHeight(dp(52));
+      item.setPadding(dp(10), dp(8), dp(6), dp(8));
+      group.addView(item);
+      if (i == origin.id) group.check(item.getId());
+    }
+    final LinearLayout details = column();
+    details.setPadding(0, 0, 0, 0);
+    box.addView(details);
+    final EditText[] fields = {
+        field(details, "GeoIP 直链", origin.urls[0], true),
+        field(details, "GeoSite 直链", origin.urls[1], true),
+        field(details, "GeoIP SHA-256（可选）", origin.sums[0], true),
+        field(details, "GeoSite SHA-256（可选）", origin.sums[1], true)
+    };
+    settingNote(details, "仅使用可信来源", "地址保存在本机，请勿填写含私密令牌的链接。仅支持公网 HTTPS 443。未填写摘要时无法独立核对文件。");
+    details.setVisibility(origin.id == GeoOrigin.CUSTOM ? View.VISIBLE : View.GONE);
+    group.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+      public void onCheckedChanged(RadioGroup g, int id) {
+        details.setVisibility(g.indexOfChild(g.findViewById(id)) == GeoOrigin.CUSTOM ? View.VISIBLE : View.GONE);
+      }
+    });
+    settingNote(box, "更换来源会关闭自动更新", "保存后点「检查并更新」才会下载。新库缺少当前规则所需分组时会保留旧库。");
+    final Button save = new Button(this);
+    save.setText("保存来源");
+    box.addView(save);
+    final MengDialog dialog = dialogBuilder().setTitle("Geo 文件来源").setView(box)
+        .setNegativeButton("取消", null).create();
+    save.setOnClickListener(new View.OnClickListener() {
+      public void onClick(View v) {
+        int id = group.indexOfChild(group.findViewById(group.getCheckedRadioButtonId()));
+        String[] values = new String[4];
+        for (int i = 0; i < fields.length; i++) values[i] = fields[i].getText().toString();
+        try {
+          GeoOrigin.choose(MainActivity.this, id, values);
+          dialog.dismiss();
+          showGeoSettings();
+        } catch (java.io.IOException error) {
+          Toast.makeText(MainActivity.this, GeoRelease.failure(error), Toast.LENGTH_LONG).show();
+        }
+      }
+    });
+    dialog.show();
+  }
+
+  private void showGeoSettings() {
+    showGeoSettings(null);
+  }
+
+  private void showGeoSettings(final android.net.Uri[] pair) {
+    final LinearLayout box = column();
+    final Button source = new Button(this);
+    source.setAllCaps(false);
+    source.setText("Geo 文件来源\n" + GeoOrigin.NAMES[GeoOrigin.get(this).id]);
+    box.addView(source);
+    settingNote(box, "优先使用本地数据", "更换来源不会替换现有文件。更新和导入通过校验后，下次连接生效。");
     final TextView status = text(GeoDownload.summary(this), 14, appearance.nodeStatusColor(), true);
     box.addView(status);
     final RouteProgress meter = new RouteProgress(box, status);
@@ -1717,28 +1832,46 @@ public final class MainActivity extends Activity {
     cancelUpdate.setOnClickListener(new View.OnClickListener() {
       public void onClick(View v) {
         cancelUpdate.setEnabled(false);
-        status.setText("正在取消下载…");
+        status.setText("正在取消…");
         GeoDownload.cancel(routeWorker);
       }
     });
     box.addView(cancelUpdate);
+    final Button local = new Button(this);
+    local.setText("从本地导入");
+    box.addView(local);
+    final Button builtin = new Button(this);
+    builtin.setText("恢复 APK 内置版本");
+    box.addView(builtin);
     final Button rollback = new Button(this);
     rollback.setText("回滚到上一版");
     rollback.setEnabled(GeoDownload.prefs(this).contains("previous"));
     box.addView(rollback);
     final MengDialog dialog = dialogBuilder().setTitle("路由数据库").setView(box)
         .setNegativeButton("关闭", null).create();
-    View.OnClickListener action = new View.OnClickListener() {
+    final View.OnClickListener action = new View.OnClickListener() {
       public void onClick(View v) {
         if (routeWorker != null) {
           Toast.makeText(MainActivity.this, "正在处理路由数据库", Toast.LENGTH_SHORT).show();
           return;
         }
-        final boolean restore = v == rollback;
+        if (v == source || v == local) {
+          dialog.dismiss();
+          if (v == source) selectGeoSource();
+          else beginGeoImport();
+          return;
+        }
+        final boolean assets = v == builtin;
+        final boolean restore = v == rollback || assets;
+        final boolean importing = v == null;
+        local.setEnabled(false);
+        source.setEnabled(false);
+        builtin.setEnabled(false);
         final Context app = getApplicationContext();
         final String rules = Routing.savedRules(prefs);
-        status.setText(restore ? "正在校验上一版…" : "正在检查并校验数据库…");
+        status.setText(importing ? "正在准备导入…" : "正在校验数据库…");
         meter.start();
+        cancelUpdate.setText(importing ? "取消导入" : "取消下载");
         cancelUpdate.setEnabled(true);
         cancelUpdate.setVisibility(restore ? View.GONE : View.VISIBLE);
         update.setEnabled(false);
@@ -1749,15 +1882,17 @@ public final class MainActivity extends Activity {
             final Thread owner = Thread.currentThread();
             String message;
             try {
-              if (restore) {
-                message = GeoDownload.rollback(app, rules);
+              if (importing) {
+                message = GeoDownload.importFiles(app, rules, pair, meter);
+              } else if (restore) {
+                message = assets ? GeoDownload.restoreBundled(app, rules) : GeoDownload.rollback(app, rules);
                 if (!GeoDownload.prefs(app).getBoolean("auto", false)) GeoUpdateJob.enable(app, false);
               } else {
                 message = GeoDownload.update(app, rules, false, meter);
               }
             } catch (Exception error) {
-              message = restore ? "上一版不可用，已保留当前版本" : GeoRelease.failure(error);
-              if (!restore && !"geo_cancelled".equals(error.getMessage())) message += "，可点下方按钮重试";
+              message = restore ? "所选版本不可用，已保留当前版本" : GeoRelease.failure(error);
+              if (importing && "geo_cancelled".equals(error.getMessage())) message = "已取消导入";
               if (restore) Diagnostics.event("vpn", "route_preflight", "rollback_failed", -1);
             }
             final String result = message;
@@ -1774,6 +1909,9 @@ public final class MainActivity extends Activity {
                 meter.bar.setVisibility(View.GONE);
                 status.setText(result + "\n" + GeoDownload.summary(app));
                 automatic.setChecked(GeoDownload.prefs(app).getBoolean("auto", false));
+                local.setEnabled(true);
+                source.setEnabled(true);
+                builtin.setEnabled(true);
                 automatic.setEnabled(true);
                 update.setEnabled(true);
                 rollback.setEnabled(GeoDownload.prefs(app).contains("previous"));
@@ -1786,7 +1924,11 @@ public final class MainActivity extends Activity {
     };
     update.setOnClickListener(action);
     rollback.setOnClickListener(action);
+    source.setOnClickListener(action);
+    local.setOnClickListener(action);
+    builtin.setOnClickListener(action);
     dialog.show();
+    if (pair != null) action.onClick(null);
   }
 
   private void networkSettings(final boolean routing) {
@@ -1794,7 +1936,7 @@ public final class MainActivity extends Activity {
     LinearLayout box = column();
     if (routing) {
       Button database = new Button(this);
-      database.setText("路由数据库 · 更新与回滚");
+      database.setText("路由数据库 · 来源与导入");
       box.addView(database);
       database.setOnClickListener(new View.OnClickListener() {
         public void onClick(View view) { showGeoSettings(); }
@@ -2386,6 +2528,7 @@ public final class MainActivity extends Activity {
   @Override
   protected void onSaveInstanceState(Bundle state) {
     super.onSaveInstanceState(state);
+    state.putParcelable("ml_geo_ip", pendingGeoIp);
     state.putString("ml_permission_node", pendingVpnNode);
     state.putString("ml_permission_origin", pendingVpnOrigin);
     state.putString("ml_permission_auth", pendingVpnAuthId);
@@ -2395,6 +2538,10 @@ public final class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, android.content.Intent data) {
     super.onActivityResult(request, result, data);
+    if (request == PICK_GEOIP || request == PICK_GEOSITE) {
+      geoPicked(request, result, data);
+      return;
+    }
     if (request == ROUTE_IMPORT) {
       if (result == RESULT_OK && data != null)
         importRoutes(data.getData());
@@ -3940,9 +4087,12 @@ public final class MainActivity extends Activity {
 
   private void confirmGeoDownload(final Node node, final String origin, final String authId) {
     dialogBuilder().setTitle("路由数据库缺失或损坏")
-        .setMessage("是否在启动 VPN 前下载 GeoIP 和 GeoSite？优先使用 GitHub，失败时可通过 jsDelivr 下载，首次安装可能使用备用快照。"
-            + "约 30 MB，可能使用移动流量。上游规则可能与内置版本不同。校验通过后将继续连接。")
+        .setMessage("未找到可用的本地数据库。是否从 " + GeoOrigin.NAMES[GeoOrigin.get(this).id]
+            + " 下载并连接？可能使用移动流量。也可以在数据库管理中选择来源或导入本地文件。")
         .setNegativeButton("取消", null)
+        .setNeutralButton("数据库管理", new android.content.DialogInterface.OnClickListener() {
+          public void onClick(android.content.DialogInterface d, int which) { showGeoSettings(); }
+        })
         .setPositiveButton("下载并连接", new android.content.DialogInterface.OnClickListener() {
           public void onClick(android.content.DialogInterface dialog, int which) {
             prepareRoutes(node, origin, authId, true);
