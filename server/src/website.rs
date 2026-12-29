@@ -18,6 +18,8 @@ use tokio::{
 pub fn valid_origin(origin: SocketAddr) -> bool {
     origin.ip().is_loopback() && origin.port() != 0
 }
+pub(crate) const SITE_QUEUE: usize = 96;
+pub(crate) const SITE_PER_IP: usize = 4;
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 1024 * 1024;
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -127,7 +129,7 @@ async fn site_slot(
         .acquire(key)
         .ok_or(429u16)?;
     let _queue = QUEUE
-        .get_or_init(|| Semaphore::new(96))
+        .get_or_init(|| Semaphore::new(SITE_QUEUE))
         .try_acquire()
         .map_err(|_| 503u16)?;
     let local = {
@@ -138,7 +140,7 @@ async fn site_slot(
         sources.retain(|_, v| v.strong_count() > 0);
         let slot = sources.entry(key).or_default();
         slot.upgrade().unwrap_or_else(|| {
-            let sem = Arc::new(Semaphore::new(4));
+            let sem = Arc::new(Semaphore::new(SITE_PER_IP));
             *slot = Arc::downgrade(&sem);
             sem
         })
@@ -737,3 +739,117 @@ async fn write_http1<S: AsyncWrite + Unpin>(stream: &mut S, p: Page, head: bool)
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod h3_site {
+    use super::*;
+    use quiche::h3::{Header, NameValue};
+    use tokio::sync::OwnedSemaphorePermit;
+
+    pub struct Request {
+        method: Method,
+        path: String,
+        origin: SocketAddr,
+    }
+
+    // 只提取已发布路径与方法。客户端的主机名、Cookie 等不会传给本机站点。
+    pub fn request(list: &[Header]) -> Option<Request> {
+        let origin = BACKEND.get()?.origin;
+        let mut headers = HeaderMap::new();
+        let (mut method, mut path, mut scheme, mut authority) = (None, None, None, None);
+        for field in list {
+            let slot = match field.name() {
+                b":method" => &mut method,
+                b":path" => &mut path,
+                b":scheme" => &mut scheme,
+                b":authority" => &mut authority,
+                name => {
+                    headers.append(
+                        http::HeaderName::from_lowercase(name).ok()?,
+                        http::HeaderValue::from_bytes(field.value()).ok()?,
+                    );
+                    continue;
+                }
+            };
+            if !headers.is_empty()
+                || slot
+                    .replace(std::str::from_utf8(field.value()).ok()?)
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let method = match method? {
+            "GET" => Method::GET,
+            "HEAD" => Method::HEAD,
+            _ => return None,
+        };
+        let path = path?;
+        let authority = authority?;
+        if scheme? != "https"
+            || authority.contains(['@', ','])
+            || authority.parse::<http::uri::Authority>().is_err()
+            || headers
+                .get("host")
+                .is_some_and(|v| v.as_bytes() != authority.as_bytes())
+            || !published(path)
+            || !safe_headers(&headers)
+        {
+            return None;
+        }
+        Some(Request {
+            method,
+            path: path.to_owned(),
+            origin,
+        })
+    }
+
+    pub struct Response {
+        pub headers: Vec<Header>,
+        pub body: Bytes,
+        // 与 H2 共用并发额度，直到正文交给 QUIC 或连接被回收。
+        _slot: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    }
+
+    pub async fn load(req: Request, ip: IpAddr) -> Response {
+        let (page, slot) = match site_slot(ip).await {
+            Ok(slot) => (fetch(&req.method, &req.path, req.origin).await, Some(slot)),
+            Err(code) => (
+                error(StatusCode::from_u16(code).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)),
+                None,
+            ),
+        };
+        let headers = match public_response(page.code, page.kind, page.length) {
+            Ok(response) => {
+                let mut fields = Vec::with_capacity(response.headers().len() + 1);
+                fields.push(Header::new(
+                    b":status",
+                    response.status().as_str().as_bytes(),
+                ));
+                fields.extend(
+                    response
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| Header::new(k.as_str().as_bytes(), v.as_bytes())),
+                );
+                fields
+            }
+            Err(_) => {
+                return Response {
+                    headers: vec![Header::new(b":status", b"500")],
+                    body: Bytes::new(),
+                    _slot: slot,
+                };
+            }
+        };
+        let body = if req.method == Method::HEAD {
+            Bytes::new()
+        } else {
+            Bytes::from(page.body)
+        };
+        Response {
+            headers,
+            body,
+            _slot: slot,
+        }
+    }
+}

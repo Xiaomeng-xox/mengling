@@ -11,7 +11,7 @@ fn unpack(buf: &[u8]) -> Option<(u64, &[u8])> {
     }
     Some((q * 4, &buf[r.off()..]))
 }
-use crate::{State, admission};
+use crate::{State, admission, website::h3_site};
 use anyhow::Result;
 use aws_lc_rs::hmac;
 use quiche::{ConnectionId, h3};
@@ -31,7 +31,24 @@ pub(super) const MTU: usize = 1350;
 
 type Timers = BTreeSet<(Instant, [u8; CID])>;
 
+type PageJobs = tokio::task::JoinSet<([u8; CID], Arc<str>, u64, h3_site::Response)>;
+
+enum PageStream {
+    Reading(Option<h3_site::Request>),
+    Loading(tokio::task::AbortHandle),
+    Sending(h3_site::Response),
+}
+
+impl Drop for PageStream {
+    fn drop(&mut self) {
+        if let Self::Loading(task) = self {
+            task.abort();
+        }
+    }
+}
+
 struct Peer {
+    pages: HashMap<u64, PageStream>,
     scheduled: Option<Instant>,
     nonce: Arc<str>,
     owner: Option<String>,
@@ -76,6 +93,7 @@ impl Peer {
     fn process(
         &mut self,
         settings: &h3::Config,
+        jobs: &mut PageJobs,
         cid: &[u8],
         down: &mpsc::Sender<Reply>,
         reap: &Arc<tokio::sync::Notify>,
@@ -95,6 +113,13 @@ impl Peer {
             match http.poll(&mut self.quic) {
                 Ok((id, h3::Event::Headers { list, more_frames })) => {
                     anyhow::ensure!(id % 4 == 0 && !self.flows.contains_key(&id));
+                    if self.pages.remove(&id).is_some() {
+                        let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10e);
+                        let _ = self
+                            .quic
+                            .stream_shutdown(id, quiche::Shutdown::Write, 0x10e);
+                        continue;
+                    }
                     let value = |key: &[u8]| {
                         let mut it = list.iter().filter(|h| h.name() == key);
                         let first = it.next()?;
@@ -177,6 +202,24 @@ impl Peer {
                             continue;
                         }
                     }
+                    // 网站只接受未绑定连接上的公开请求，不占用中转流。
+                    if base
+                        && self.owner.is_none()
+                        && let Some(req) = h3_site::request(&list)
+                    {
+                        if self.pages.len() >= crate::website::SITE_PER_IP {
+                            http.send_response(
+                                &mut self.quic,
+                                id,
+                                &[h3::Header::new(b":status", b"429")],
+                                true,
+                            )?;
+                            let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+                        } else {
+                            self.pages.insert(id, PageStream::Reading(Some(req)));
+                        }
+                        continue;
+                    }
                     http.send_response(
                         &mut self.quic,
                         id,
@@ -184,6 +227,32 @@ impl Peer {
                         true,
                     )?;
                     let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+                }
+                Ok((id, h3::Event::Finished)) if self.pages.contains_key(&id) => {
+                    let Some(PageStream::Reading(req)) = self.pages.get_mut(&id) else {
+                        continue;
+                    };
+                    let Some(req) = req.take() else { continue };
+                    if jobs.len() >= crate::website::SITE_QUEUE {
+                        self.pages.remove(&id);
+                        let _ = self
+                            .quic
+                            .stream_shutdown(id, quiche::Shutdown::Write, 0x107);
+                        continue;
+                    }
+                    let cid: [u8; CID] = cid.try_into()?;
+                    let nonce = self.nonce.clone();
+                    let ip = self.remote.ip();
+                    let task =
+                        jobs.spawn(async move { (cid, nonce, id, h3_site::load(req, ip).await) });
+                    self.pages.insert(id, PageStream::Loading(task));
+                }
+                Ok((id, h3::Event::Data | h3::Event::Reset(_))) if self.pages.contains_key(&id) => {
+                    self.pages.remove(&id);
+                    let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+                    let _ = self
+                        .quic
+                        .stream_shutdown(id, quiche::Shutdown::Write, 0x10c);
                 }
                 Ok((0, h3::Event::Data)) => anyhow::bail!("unexpected binding body"),
                 Ok((id, h3::Event::Finished | h3::Event::Reset(_) | h3::Event::Data)) => {
@@ -251,7 +320,49 @@ impl Peer {
                 .stream_shutdown(msg.stream, quiche::Shutdown::Write, 0x10c);
         }
     }
+    // 流控阻塞时保留未发送部分，等待后续 QUIC 事件，不在这里循环等待。
+    fn flush_pages(&mut self) {
+        let Some(http) = self.http.as_mut() else {
+            return;
+        };
+        self.pages.retain(|&id, state| {
+            let PageStream::Sending(page) = state else {
+                return true;
+            };
+            if !page.headers.is_empty() {
+                let fin = page.body.is_empty();
+                match http.send_response(&mut self.quic, id, &page.headers, fin) {
+                    Ok(()) if fin => return false,
+                    Ok(()) => page.headers.clear(),
+                    Err(h3::Error::StreamBlocked | h3::Error::Done) => return true,
+                    Err(_) => {
+                        let _ = self
+                            .quic
+                            .stream_shutdown(id, quiche::Shutdown::Write, 0x102);
+                        return false;
+                    }
+                }
+            }
+            match http.send_body(&mut self.quic, id, &page.body, true) {
+                Ok(n) => {
+                    bytes::Buf::advance(&mut page.body, n);
+                    !page.body.is_empty()
+                }
+                Err(h3::Error::Done | h3::Error::StreamBlocked) => true,
+                Err(_) => {
+                    let _ = self
+                        .quic
+                        .stream_shutdown(id, quiche::Shutdown::Write, 0x102);
+                    false
+                }
+            }
+        });
+    }
+
     fn flush(&mut self, socket: &UdpSocket) -> Result<()> {
+        if !self.pages.is_empty() {
+            self.flush_pages();
+        }
         if let Some((at, to, data)) = self.pending.take() {
             if at > Instant::now() {
                 self.pending = Some((at, to, data));
@@ -372,6 +483,7 @@ pub(super) async fn run(
             }
             let mut peers: HashMap<[u8; CID], Peer> = HashMap::new();
             let mut timers = Timers::new();
+            let mut jobs = PageJobs::new();
             let mut buf = vec![0; MTU + 1];
             let mut listener_buffer = if state.relay_udp_system_only || state.relay_udp_socket_buffer != 0 {
                 None
@@ -440,6 +552,21 @@ pub(super) async fn run(
                                 p.schedule(&mut timers,cid);
                             }
                         }
+                        continue;
+                    }
+                    Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                        let Ok((cid, nonce, id, page)) = result else { continue };
+                        let Some(p) = peers.get_mut(&cid) else { continue };
+                        if !Arc::ptr_eq(&p.nonce, &nonce)
+                            || !matches!(p.pages.get(&id), Some(PageStream::Loading(_)))
+                        {
+                            continue;
+                        }
+                        p.pages.insert(id, PageStream::Sending(page));
+                        if p.flush(&socket).is_err() {
+                            p.expires = Instant::now();
+                        }
+                        p.schedule(&mut timers, cid);
                         continue;
                     }
                     Some(msg)=replies.recv()=>{
@@ -562,6 +689,7 @@ pub(super) async fn run(
                         cid,
                         Peer {
                             scheduled: None,
+                            pages: HashMap::new(),
                             remote,
                             quic,
                             http: None,
@@ -605,7 +733,7 @@ pub(super) async fn run(
                     }
                 }
                 if received && (remote==peer.remote || peer.quic.is_path_validated(local,remote).unwrap_or(false))
-                    && peer.process(&settings, id, &down, &reap).is_err()
+                    && peer.process(&settings, &mut jobs, id, &down, &reap).is_err()
                 {
                     let _ = peer.quic.close(true, 0x102, b"");
                 }
