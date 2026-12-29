@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
@@ -15,6 +16,8 @@ final class H3Lane implements Runnable, Closeable {
 
   interface Stream {
     void onState(int state);
+
+    void onWritable();
 
     void onPacket(byte[] data);
   }
@@ -53,6 +56,8 @@ final class H3Lane implements Runnable, Closeable {
 
   private static native long connectUdp(long ptr, String ticket, String path);
 
+  private static native int sendSlots(long ptr);
+
   private static native int submit(long ptr, long id, byte[][] data, int count);
 
   private static native void resetStream(long ptr, long id);
@@ -60,6 +65,7 @@ final class H3Lane implements Runnable, Closeable {
   private static native void destroy(long ptr);
 
   private final HashMap<Long, Stream> streams = new HashMap<Long, Stream>();
+  private final HashSet<Stream> writers = new HashSet<Stream>();
   private final Transport transport;
   private long ptr;
   private volatile boolean closed;
@@ -191,6 +197,15 @@ final class H3Lane implements Runnable, Closeable {
     return id;
   }
 
+  // 查询空位和提交同一批数据报期间，调用方持有载体锁。
+  synchronized int writableSlots(long id) throws IOException {
+    Stream stream = streams.get(id);
+    if (closed || stream == null) throw new IOException("h3_stream_closed");
+    int available = sendSlots(ptr);
+    if (available == 0) writers.add(stream);
+    return available;
+  }
+
   synchronized int send(long id, byte[][] batch, int n) throws IOException {
     if (closed || !streams.containsKey(id)) throw new IOException("h3_stream_closed");
     int mask = submit(ptr, id, batch, n);
@@ -199,7 +214,9 @@ final class H3Lane implements Runnable, Closeable {
   }
 
   synchronized void remove(long id) {
-    if (streams.remove(id) != null && !closed) {
+    Stream stream = streams.remove(id);
+    if (stream != null && !closed) {
+      writers.remove(stream);
       resetStream(ptr, id);
       wake(ptr);
     }
@@ -225,6 +242,10 @@ final class H3Lane implements Runnable, Closeable {
             if (nonce == null) failure = startupFailure(ptr, false);
             return;
           }
+          if (!writers.isEmpty() && sendSlots(ptr) > 0) {
+            for (Stream stream : writers) stream.onWritable();
+            writers.clear();
+          }
           if (nonce == null) {
             nonce = binding(ptr);
             if (nonce != null) notifyAll();
@@ -241,6 +262,7 @@ final class H3Lane implements Runnable, Closeable {
         closed = true;
         notifyAll();
         for (Stream stream : streams.values()) stream.onState(-1);
+        writers.clear();
         streams.clear();
         destroy(ptr);
         ptr = 0;

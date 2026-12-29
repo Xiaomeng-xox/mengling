@@ -12,6 +12,7 @@
 
 #define JNI(name) Java_com_example_mengling_H3Lane_##name
 #define MTU 1350
+#define DGRAM_SEND_CAPACITY 128
 #define HDR(k, v) {(const uint8_t *)(k), sizeof(k) - 1, (const uint8_t *)(v), strlen(v)}
 #define CTX struct lane *s = (struct lane *)(intptr_t)ptr
 // H3Lane 串行访问 QUIC 状态，等待和唤醒通过 eventfd 在锁外协作。
@@ -30,7 +31,7 @@ struct lane {
     size_t pending;
     int sent_initial, saw_peer, init_failed;
     unsigned transient_errors;
-    int64_t at, deadline;
+    int64_t at, deadline, next_wake;
 };
 static int64_t now_ns(void) {
     struct timespec t;
@@ -109,7 +110,7 @@ JNIEXPORT jlong JNICALL JNI(createBound)(JNIEnv *e, jclass cls, jint fd, jstring
     quiche_config_set_initial_max_stream_data_uni(c, 16384);
     quiche_config_set_initial_max_streams_uni(c, 3);
     quiche_config_set_disable_active_migration(c, true);
-    quiche_config_enable_dgram(c, true, 128, 128);
+    quiche_config_enable_dgram(c, true, 128, DGRAM_SEND_CAPACITY);
     quiche_config_enable_pacing(c, true);
     s->q = quiche_connect(name, scid, sizeof scid, (struct sockaddr *)&s->local, s->llen,
                           (struct sockaddr *)&s->remote, s->rlen, c);
@@ -309,6 +310,7 @@ JNIEXPORT jlong JNICALL JNI(step)(JNIEnv *e, jobject obj, jlong ptr) {
     int64_t next = s->deadline ? s->deadline : now + 90000000000LL;
     if (s->pending && s->at < next)
         next = s->at;
+    s->next_wake = next;
     return sent == 2 || next < now ? 0 : next - now;
 }
 // 0: unknown or security-sensitive failure. 1: no reply. 2: local init.
@@ -330,6 +332,12 @@ JNIEXPORT void JNICALL JNI(sleepIO)(JNIEnv *e, jclass cls, jlong ptr, jlong ns) 
     (void)cls;
     CTX;
     struct pollfd p[2] = {{s->fd, POLLIN, 0}, {s->wake, POLLIN, 0}};
+    // 扣除 step 返回后到进入 ppoll 之前的调度耗时。
+    int64_t remaining = s->next_wake - now_ns();
+    if (remaining <= 0 || ns <= 0)
+        return;
+    if (remaining < ns)
+        ns = remaining;
     struct timespec delay = {ns / 1000000000, ns % 1000000000};
     if (ppoll(p, 2, &delay, NULL) > 0 && p[1].revents & POLLIN) {
         uint64_t v;
@@ -367,6 +375,16 @@ JNIEXPORT jlong JNICALL JNI(connectUdp)(JNIEnv *e, jclass cls, jlong ptr, jstrin
                                   HDR("x-ml-ticket", t)};
     return quiche_h3_send_request(s->h, s->q, headers, 7, false);
 }
+JNIEXPORT jint JNICALL JNI(sendSlots)(JNIEnv *e, jclass cls, jlong ptr) {
+    (void)e;
+    (void)cls;
+    CTX;
+    ssize_t used = quiche_conn_dgram_send_queue_len(s->q);
+    if (used < 0 || used >= DGRAM_SEND_CAPACITY)
+        return 0;
+    return (jint)(DGRAM_SEND_CAPACITY - used);
+}
+
 // 提交一批 UDP 数据报，低 16 位标记已接收项，高 16 位标记超长项。
 JNIEXPORT jint JNICALL JNI(submit)(JNIEnv *e, jclass cls, jlong ptr, jlong id, jobjectArray batch,
                                    jint count) {

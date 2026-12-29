@@ -2577,6 +2577,12 @@ final class LocalSocks implements Closeable {
     private final Semaphore h3Signal = new Semaphore(0);
     private volatile int h3State;
     private volatile UdpPending inbound;
+    private volatile boolean waitingForSpace;
+
+    public void onWritable() {
+      waitingForSpace = false;
+      signalH3();
+    }
 
     private void signalH3() {
       if (h3Signal.availablePermits() == 0) h3Signal.release();
@@ -2614,7 +2620,7 @@ final class LocalSocks implements Closeable {
       request.timeout().timeout(settings.connect, TimeUnit.SECONDS);
       long id = -1;
       UdpPending q =
-          new UdpPending(128, 256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500));
+          UdpPending.h3Inbound(256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500));
       inbound = q;
       try {
         try (Response response = request.execute()) {
@@ -2645,33 +2651,51 @@ final class LocalSocks implements Closeable {
         byte[][] batch = new byte[16][];
         byte[] reply = Arrays.copyOf(header, header.length + 1350);
         DatagramPacket packet = new DatagramPacket(reply, reply.length, loop, peer);
+        UdpPending.Entry first = null;
         while (!stopped.get() && !closed.get() && h3State == 1 && !idle()) {
           int n = 0;
-          UdpPending.Entry first = pending.pollEntry(0, TimeUnit.NANOSECONDS);
-          if (first != null) {
-            if (paceUp.acquire(first.data.length, pending.remaining(first), closed, stopped)
-                && pending.remaining(first) > 0) {
-              batch[n++] = first.data;
-              while (n < batch.length) {
-                byte[] data = pending.pollWithin(UDP_MAX, paceUp);
-                if (data == null) break;
-                batch[n++] = data;
-              }
-              int mask = lane.send(id, batch, n);
-              for (int i = 0; i < n; i++) {
-                int size = batch[i].length;
-                batch[i] = null;
-                if ((mask & (1 << i)) == 0) {
-                  if ((mask & (1 << (i + 16))) != 0) stats.udpOversized.incrementAndGet();
-                  stats.udpDropped.incrementAndGet();
-                  continue;
+          if (first == null && !waitingForSpace) {
+            first = pending.pollEntry(0, TimeUnit.NANOSECONDS);
+            if (first != null
+                && !paceUp.acquire(first.data.length, pending.remaining(first), closed, stopped)) {
+              pending.droppedExpired();
+              first = null;
+            }
+          }
+          int mask = 0;
+          if (first != null && !waitingForSpace) {
+            synchronized (lane) {
+              if (pending.remaining(first) <= 0) {
+                pending.droppedExpired();
+                first = null;
+              } else {
+                int limit = Math.min(batch.length, lane.writableSlots(id));
+                waitingForSpace = limit == 0;
+                if (!waitingForSpace) {
+                  batch[n++] = first.data;
+                  first = null;
+                  while (n < limit) {
+                    byte[] data = pending.pollWithin(UDP_MAX, paceUp);
+                    if (data == null) break;
+                    batch[n++] = data;
+                  }
+                  mask = lane.send(id, batch, n);
                 }
-                stats.up.addAndGet(size);
-                stats.relayUp.addAndGet(size);
-                markPayload(true, size);
-                stats.targetPayload("中转", host, port, true, size);
               }
-            } else pending.droppedExpired();
+            }
+          }
+          for (int i = 0; i < n; i++) {
+            int size = batch[i].length;
+            batch[i] = null;
+            if ((mask & (1 << i)) == 0) {
+              if ((mask & (1 << (i + 16))) != 0) stats.udpOversized.incrementAndGet();
+              stats.udpDropped.incrementAndGet();
+              continue;
+            }
+            stats.up.addAndGet(size);
+            stats.relayUp.addAndGet(size);
+            markPayload(true, size);
+            stats.targetPayload("中转", host, port, true, size);
           }
           int received = 0;
           while (received < 16) {
@@ -2692,7 +2716,18 @@ final class LocalSocks implements Closeable {
             markPayload(true, size);
             stats.targetPayload("中转", host, port, false, size);
           }
-          if (first == null && received == 0) h3Signal.tryAcquire(1, TimeUnit.SECONDS);
+          if (n == 0 && received == 0) {
+            if (first == null) {
+              if (waitingForSpace || pending.isEmpty()) h3Signal.tryAcquire(1, TimeUnit.SECONDS);
+            } else if (waitingForSpace) {
+              long left = pending.remaining(first);
+              if (left > 0) h3Signal.tryAcquire(left, TimeUnit.NANOSECONDS);
+              if (pending.remaining(first) <= 0) {
+                pending.droppedExpired();
+                first = null;
+              }
+            }
+          }
         }
       } finally {
         try {
@@ -2711,7 +2746,8 @@ final class LocalSocks implements Closeable {
     final byte[] header;
     final UdpPending pending =
         new UdpPending(128, 256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500));
-    final RelayAts.UdpFeedback feedback = new RelayAts.UdpFeedback();
+    // 拥塞反馈只暂停可选填充，不再对上传数据报重复限速。
+    private volatile long paddingPausedUntil;
     final java.util.concurrent.atomic.AtomicLong
         queueDrops = new java.util.concurrent.atomic.AtomicLong(),
         openingDrops = new java.util.concurrent.atomic.AtomicLong();
@@ -2852,7 +2888,7 @@ final class LocalSocks implements Closeable {
       String serverFlow = "unknown";
       AuthClient selectedLane = null;
       RelayCarriers.Lease lease = null;
-      long begin = System.nanoTime(), downFeedback = 0;
+      long begin = System.nanoTime(), upFeedback = 0, downFeedback = 0;
       stats.udpFlows.incrementAndGet();
       try {
         if (stopped.get() || closed.get()) return;
@@ -2967,22 +3003,15 @@ final class LocalSocks implements Closeable {
                                     if (idle()) break;
                                     continue;
                                   }
-                                  if (!feedback.acquire(
-                                      pending.remaining(first), closed, stopped)) {
-                                    pending.droppedExpired();
-                                    continue;
-                                  }
                                   if (!paceUp.acquire(
                                       first.data.length,
                                       pending.remaining(first),
                                       closed,
                                       stopped)) {
-                                    feedback.refund();
                                     pending.droppedExpired();
                                     continue;
                                   }
                                   if (pending.remaining(first) <= 0) {
-                                    feedback.refund();
                                     pending.droppedExpired();
                                     continue;
                                   }
@@ -3008,16 +3037,14 @@ final class LocalSocks implements Closeable {
                                               p.length,
                                               !paddingEnabled.get()
                                                   || ats.paddingBusy()
-                                                  || feedback.pressured(),
+                                                  || paddingPausedUntil - System.nanoTime() > 0,
                                               room);
                                       bytes += p.length;
                                       count++;
                                       if (count >= limit || stopped.get() || closed.get()) break;
-                                      if (!feedback.tryPacket()) break;
                                       p =
                                           pending.pollWithin(
                                               ats.batchBytes() - bytes - overhead - 4, paceUp);
-                                      if (p == null) feedback.refund();
                                     } while (p != null);
                                     sink.flush();
                                   } finally {
@@ -3025,7 +3052,6 @@ final class LocalSocks implements Closeable {
                                       healthWrite.end(
                                           HealthCounters.H2_WRITE, System.nanoTime() - started);
                                   }
-                                  feedback.sent(count);
                                   ats.completed(
                                       count,
                                       bytes + overhead,
@@ -3121,7 +3147,6 @@ final class LocalSocks implements Closeable {
         countedH2 = true;
         stats.record("UDP", host, port, "服务端已接受", "中转成功");
         stats.forward.incrementAndGet();
-        if (feedbackNegotiated) feedback.enable();
         accepted.set(true);
         opened.countDown();
         DataInputStream down = new DataInputStream(response.body().byteStream());
@@ -3134,7 +3159,8 @@ final class LocalSocks implements Closeable {
         while (!stopped.get() && !closed.get()) {
           int n = frames.read(down, reply, header.length);
           if (n == RelayFrame.Reader.CONGESTION) {
-            feedback.congested();
+            upFeedback++;
+            paddingPausedUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             stats.frameDown.addAndGet(frames.overhead);
             continue;
           }
@@ -3194,9 +3220,9 @@ final class LocalSocks implements Closeable {
             pending.peakBytes(),
             pending.maxWaitMs(),
             udpQueueBudget.peak());
-        if (feedback.received() != 0 || downFeedback != 0)
+        if (upFeedback != 0 || downFeedback != 0)
           Diagnostics.event(
-              "relay", "udp_feedback", "up_" + feedback.received() + "_down_" + downFeedback, -1);
+              "relay", "udp_feedback", "up_" + upFeedback + "_down_" + downFeedback, -1);
         if (selectedLane != null) selectedLane.clearRelayTrace();
         if (lease != null) lease.close();
         done.set(true);
@@ -3562,11 +3588,15 @@ final class UdpPending {
     return expired;
   }
 
+  static UdpPending h3Inbound(int limit, RelayAts.Budget shared, long age) {
+    return new UdpPending(limit / ENTRY_CHARGE, limit, shared, age);
+  }
+
   synchronized boolean offerOwned(byte[] p) {
     expire();
     if (closed
         || queue.size() >= maxPackets
-        || p.length > maxBytes - bytes
+        || p.length > maxBytes - bytes - (queue.size() + 1) * ENTRY_CHARGE
         || !global.acquire((long) p.length + ENTRY_CHARGE)) return false;
     boolean added = false;
     try {
