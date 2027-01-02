@@ -207,3 +207,7 @@ zerotrie-0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 zerovec-0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x | 
 zerovec-derive-0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x | 
 zmij-1.0.23 | MIT | https://github.com/dtolnay/zmij | 
+tokio-boring-5.7.2 | MIT OR Apache-2.0 | https://github.com/cloudflare/boring | 
+antidote-1.1.0 | MIT/Apache-2.0 | https://github.com/sfackler/rust-antidote | 
+linked_hash_set-0.1.6 | Apache-2.0 | https://github.com/alexheretic/linked-hash-set | 
+linked-hash-map-0.5.6 | MIT/Apache-2.0 | https://github.com/contain-rs/linked-hash-map | 

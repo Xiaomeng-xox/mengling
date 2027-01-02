@@ -14,7 +14,9 @@ final class VpnSettings {
       UDP = "vpn_udp_v21";
   static final String DEFAULT_DNS = "1.1.1.1";
   static final String H2_UDP = "udp_h2_explicit_v1";
-  boolean h2Udp, sniffing, routeOnly, quicHint;
+  static final String DUAL_H3 = "udp_h3_dual_v1";
+  static final String ADAPTIVE_H3 = "udp_h3_adaptive_v1";
+  boolean adaptiveH3, dualH3, h2Udp, sniffing, routeOnly, quicHint;
   int domainStrategy;
   static final String IPV6 = "vpn_ipv6_206",
       UDP_RELAY = "vpn_udp_relay_206",
@@ -292,7 +294,7 @@ final class VpnSettings {
     private final android.app.ActivityManager manager;
     private final android.app.ActivityManager.MemoryInfo memory =
         new android.app.ActivityManager.MemoryInfo();
-    volatile int work, ordinary, transport;
+    volatile int work, ordinary, transport, quicSpare;
     volatile boolean constrained;
     volatile String snapshot = "", rssLabel = "待采样";
     private long next;
@@ -387,6 +389,8 @@ final class VpnSettings {
           + (files > 0 ? " / " + files : "") + "\n受保护套接字 " + tracked
           + " · 原生堆 " + FlowStats.format(nativeBytes);
       constrained = low || desired < maximum * 3 / 4;
+      // Each additional UDP driver owns a protected socket and a duplicated descriptor.
+      quicSpare = constrained ? 0 : Math.min(spare / 2, Math.max(0, desired - active));
       boolean busy = constrained || work < desired
           || threads > lastThreads + 16 || active > maximum / 2;
       next = now + (busy ? 1000 : 3000);
@@ -432,6 +436,8 @@ final class VpnSettings {
     cfg.routeOnly = p.getBoolean("routeOnly", true);
     cfg.quicHint = cfg.sniffing && p.getBoolean("quicHint", false);
     cfg.h2Udp = p.getBoolean(H2_UDP, false);
+    cfg.dualH3 = cfg.udpRelay && !cfg.h2Udp && p.getBoolean(DUAL_H3, false);
+    cfg.adaptiveH3 = cfg.dualH3 && p.getBoolean(ADAPTIVE_H3, false);
     return cfg;
   }
 

@@ -5,11 +5,12 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 
-/** 每个 VPN 会话按需启动一个原生 QUIC 驱动，按流分发 UDP 数据报。 */
-final class H3Lane implements Runnable, Closeable {
+/** 每条连接独占一个原生 QUIC 驱动，按流分发 UDP 数据报。 */
+final class H3Lane implements Runnable, Closeable, H3Pool.Lane {
   interface Transport extends Closeable {
     int fd();
   }
@@ -20,10 +21,14 @@ final class H3Lane implements Runnable, Closeable {
     void onWritable();
 
     void onPacket(byte[] data);
+
+    boolean onCapsule(byte[] data);
+
+    boolean cancelled();
   }
 
-  private static native long createBound(
-      int fd, String host, String authority, byte[] pin, byte[] cid, boolean hybrid, String ticket);
+  private static native long createBoundEch(
+      int fd, String host, String authority, byte[] pin, byte[] cid, boolean hybrid, String ticket, byte[] ech);
 
   private native long step(long ptr);
   private static native long[] measure(long ptr, int fd);
@@ -65,14 +70,146 @@ final class H3Lane implements Runnable, Closeable {
   private static native void destroy(long ptr);
 
   private final HashMap<Long, Stream> streams = new HashMap<Long, Stream>();
-  private final HashSet<Stream> writers = new HashSet<Stream>();
+  // Under the lane lock, reserve one native queue slot per notified writer.
+  // Repeated driver ticks must not advertise the same space a second time.
+  static final class Writers {
+    private final LinkedHashSet<Stream> waiting = new LinkedHashSet<>();
+    private final HashSet<Stream> notified = new HashSet<>();
+
+    boolean isEmpty() {
+      return waiting.isEmpty() && notified.isEmpty();
+    }
+
+    boolean hasWaiters() {
+      return !waiting.isEmpty();
+    }
+
+    void signal(int slots) {
+      int free = slots - notified.size();
+      if (free <= 0 || waiting.isEmpty()) return;
+      java.util.Iterator<Stream> it = waiting.iterator();
+      while (free > 0 && it.hasNext()) {
+        Stream next = it.next();
+        it.remove();
+        notified.add(next);
+        next.onWritable();
+        free--;
+      }
+    }
+
+    int claim(Stream stream, int slots) {
+      if (isEmpty() && slots > 0) return slots;
+      if (waiting.contains(stream)) return 0;
+      boolean turn = notified.remove(stream);
+      if (!turn && !waiting.isEmpty()) signal(slots);
+      int free = slots - notified.size();
+      if (free <= 0) {
+        waiting.add(stream);
+        return 0;
+      }
+      if (!waiting.isEmpty()) return 1;
+      return Math.max(1, slots / (notified.size() + 1));
+    }
+
+    boolean remove(Stream stream) {
+      return waiting.remove(stream) || notified.remove(stream);
+    }
+
+    void clear() {
+      waiting.clear();
+      notified.clear();
+    }
+  }
+
+  private final Writers writers = new Writers();
   private final Transport transport;
   private long ptr;
   private volatile boolean closed;
-  private int failure;
+  private int failure, blockedOpens;
+  // Guarded by the lane lock. Empty peers expire after 10 s before the first
+  // accepted flow, then 75 s. Leave room for the next control-plane grant.
+  static final class Health {
+    private long reuseUntil;
+    private int timeouts, pendingGrants;
+
+    Health(long start) {
+      reuseUntil = start + TimeUnit.SECONDS.toNanos(7);
+    }
+
+    void activity(long now) {
+      reuseUntil = now + TimeUnit.SECONDS.toNanos(60);
+    }
+
+    void confirmed(long now) {
+      activity(now);
+      timeouts = 0;
+    }
+
+    void beginGrant() {
+      pendingGrants++;
+    }
+
+    void endGrant() {
+      pendingGrants--;
+    }
+
+    boolean expired(long now) {
+      return pendingGrants == 0 && now - reuseUntil >= 0;
+    }
+
+    boolean timeout() {
+      return ++timeouts == 2;
+    }
+  }
+
+  private final Health health;
+  private volatile boolean retired;
+  private boolean unexpectedExit, startupFailed;
+
+  synchronized void beginGrant() {
+    health.beginGrant();
+  }
+
+  synchronized void endGrant() {
+    health.endGrant();
+  }
+
+  synchronized boolean retireIdle(long now) {
+    if (ready() && streams.isEmpty() && blockedOpens == 0 && health.expired(now)) {
+      close();
+      return true;
+    }
+    return false;
+  }
+
+  synchronized boolean openTimedOut() {
+    if (!ready() || draining() || !health.timeout()) return false;
+    retired = true;
+    notifyAll();
+    if (streams.isEmpty()) close();
+    return true;
+  }
+
+  synchronized boolean unexpectedExit() {
+    return unexpectedExit;
+  }
+
+  private volatile long goAway = Long.MAX_VALUE;
+
+  public synchronized boolean waiting() {
+    return blockedOpens > 0 || !writers.isEmpty();
+  }
+
+  public synchronized int load() {
+    return streams.size() + health.pendingGrants;
+  }
+
+  public boolean draining() {
+    return !closed && (retired || goAway != Long.MAX_VALUE);
+  }
 
   synchronized int startupError() {
-    return failure;
+    return startupFailed ? failure : -1;
   }
 
   private volatile String nonce;
@@ -87,6 +224,7 @@ final class H3Lane implements Runnable, Closeable {
       deadline = responseDeadline;
       return false;
     }
+    startupFailed = true;
     failure = reason;
     return true;
   }
@@ -134,7 +272,7 @@ final class H3Lane implements Runnable, Closeable {
       String host,
       String authority,
       byte[] pin,
-      boolean hybrid,
+      boolean hybrid, byte[] ech,
       int timeoutMillis,
       int responseMillis,
       Executor pool,
@@ -143,13 +281,14 @@ final class H3Lane implements Runnable, Closeable {
     transport = t;
     boundLeaf = pin.clone();
     long start = System.nanoTime();
+    health = new Health(start);
     deadline = start + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
     responseDeadline = start + TimeUnit.MILLISECONDS.toNanos(Math.max(timeoutMillis, responseMillis));
     try {
       if (!supported()) throw new IOException("h3_abi_unavailable");
       byte[] cid = new byte[16];
       new SecureRandom().nextBytes(cid);
-      ptr = createBound(t.fd(), host, authority, pin, cid, hybrid, ticket);
+      ptr = createBoundEch(t.fd(), host, authority, pin, cid, hybrid, ticket, ech);
       if (ptr == 0) throw new IOException("h3_init");
       pool.execute(this);
     } catch (LinkageError problem) {
@@ -160,17 +299,18 @@ final class H3Lane implements Runnable, Closeable {
     }
   }
 
-  boolean alive() {
+  public boolean alive() {
     return !closed;
   }
 
-  boolean ready() {
+  public boolean ready() {
     return !closed && nonce != null;
   }
 
   // 等待服务端确认绑定，超时或关闭时唤醒等待方。
-  synchronized String awaitBinding() throws Exception {
+  synchronized String awaitBinding(Stream stream) throws Exception {
     while (!closed && nonce == null) {
+      if (stream.cancelled()) throw new IOException("h3_open_cancelled");
       long remaining = deadline - System.nanoTime();
       if (remaining <= 0) {
         if (!timedOut()) continue;
@@ -179,20 +319,40 @@ final class H3Lane implements Runnable, Closeable {
       }
       TimeUnit.NANOSECONDS.timedWait(this, remaining);
     }
+    if (stream.cancelled()) throw new IOException("h3_open_cancelled");
     if (closed) throw new IOException("h3_handshake_failed");
     return nonce;
   }
 
-  synchronized long open(String ticket, String path, Stream stream) throws IOException {
+  synchronized long open(String ticket, String path, Stream stream, long until)
+      throws IOException, InterruptedException {
     if (!ready()
         || ticket == null
         || !ticket.matches("[a-f0-9]{64}")
         || path == null
         || !path.matches("/[.]well-known/masque/udp/[a-fA-F0-9.%]+/[0-9]{1,5}/"))
       throw new IOException("h3_grant_invalid");
-    long id = connectUdp(ptr, ticket, path);
-    if (id <= 0 || id % 4 != 0) throw new IOException("h3_connect_rejected");
+    long id = 0;
+    for (;;) {
+      if (!ready() || draining() || stream.cancelled()) throw new IOException("h3_open_cancelled");
+      if (until - System.nanoTime() <= 0)
+        throw new IOException(id == -2 ? "h3_stream_blocked"
+            : id == -3 ? "h3_stream_limit" : "h3_connect_timeout");
+      id = connectUdp(ptr, ticket, path);
+      if (id > 0 && id % 4 == 0) break;
+      if (id != -2 && id != -3) throw new IOException("h3_connect_rejected");
+      long left = until - System.nanoTime();
+      if (left <= 0) throw new IOException(id == -2 ? "h3_stream_blocked" : "h3_stream_limit");
+      wake(ptr);
+      blockedOpens++;
+      try {
+        TimeUnit.NANOSECONDS.timedWait(this, left);
+      } finally {
+        blockedOpens--;
+      }
+    }
     streams.put(id, stream);
+    if (blockedOpens > 0) notifyAll();
     wake(ptr);
     return id;
   }
@@ -200,14 +360,18 @@ final class H3Lane implements Runnable, Closeable {
   // 查询空位和提交同一批数据报期间，调用方持有载体锁。
   synchronized int writableSlots(long id) throws IOException {
     Stream stream = streams.get(id);
-    if (closed || stream == null) throw new IOException("h3_stream_closed");
-    int available = sendSlots(ptr);
-    if (available == 0) writers.add(stream);
-    return available;
+    if (closed || id >= goAway || stream == null) throw new IOException("h3_stream_closed");
+    return writers.claim(stream, sendSlots(ptr));
+  }
+
+  synchronized void cancelWrite(long id) {
+    Stream stream = streams.get(id);
+    if (!closed && stream != null && writers.remove(stream) && writers.hasWaiters())
+      writers.signal(sendSlots(ptr));
   }
 
   synchronized int send(long id, byte[][] batch, int n) throws IOException {
-    if (closed || !streams.containsKey(id)) throw new IOException("h3_stream_closed");
+    if (closed || id >= goAway || !streams.containsKey(id)) throw new IOException("h3_stream_closed");
     int mask = submit(ptr, id, batch, n);
     wake(ptr);
     return mask;
@@ -218,16 +382,42 @@ final class H3Lane implements Runnable, Closeable {
     if (stream != null && !closed) {
       writers.remove(stream);
       resetStream(ptr, id);
-      wake(ptr);
+      if (draining() && streams.isEmpty()) close();
+      else wake(ptr);
     }
   }
 
   // Called only inside step(). Keep socket I/O and pacing off the driver.
   private void event(long id, int code, byte[] packet) {
+    if (code == 5) {
+      notifyAll();
+      return;
+    }
+    if (id < goAway && streams.containsKey(id)) {
+      if (code == 1) health.confirmed(System.nanoTime());
+      else if (code == 2 || code == 4) health.activity(System.nanoTime());
+    }
+    goAway = dispatch(streams, goAway, id, code, packet);
+    if (code == 3) notifyAll();
+    if (draining() && streams.isEmpty()) close();
+  }
+
+  static long dispatch(HashMap<Long, Stream> streams, long limit, long id, int code, byte[] packet) {
+    if (code == 3) {
+      if (id >= limit) return limit;
+      for (java.util.Map.Entry<Long, Stream> entry : streams.entrySet()) {
+        long key = entry.getKey();
+        if (key >= id && key < limit) entry.getValue().onState(-1);
+      }
+      return id;
+    }
     Stream stream = streams.get(id);
-    if (stream == null) return;
-    if (code == 2) stream.onPacket(packet);
+    if (stream == null || id >= limit) return limit;
+    if (code == 4) {
+      if (!stream.onCapsule(packet)) stream.onState(-1);
+    } else if (code == 2) stream.onPacket(packet);
     else stream.onState(code);
+    return limit;
   }
 
   // 驱动原生事件循环，退出时通知各流并释放原生句柄和套接字。
@@ -242,10 +432,8 @@ final class H3Lane implements Runnable, Closeable {
             if (nonce == null) failure = startupFailure(ptr, false);
             return;
           }
-          if (!writers.isEmpty() && sendSlots(ptr) > 0) {
-            for (Stream stream : writers) stream.onWritable();
-            writers.clear();
-          }
+          if (closed) return;
+          if (writers.hasWaiters()) writers.signal(sendSlots(ptr));
           if (nonce == null) {
             nonce = binding(ptr);
             if (nonce != null) notifyAll();
@@ -259,6 +447,8 @@ final class H3Lane implements Runnable, Closeable {
       }
     } finally {
       synchronized (this) {
+        if (!closed && nonce == null) startupFailed = true;
+        unexpectedExit = !closed && nonce != null && !draining();
         closed = true;
         notifyAll();
         for (Stream stream : streams.values()) stream.onState(-1);
@@ -272,6 +462,10 @@ final class H3Lane implements Runnable, Closeable {
       } catch (IOException ignored) {
       }
     }
+  }
+
+  synchronized void cancelOpen() {
+    if (nonce == null || blockedOpens > 0) notifyAll();
   }
 
   public synchronized void close() {

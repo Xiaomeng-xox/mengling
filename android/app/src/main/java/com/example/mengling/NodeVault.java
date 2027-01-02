@@ -95,6 +95,25 @@ final class NodeVault {
         });
   }
 
+  // 与保存共用串行队列，避免重启时读取编辑前的节点。仅在 VPN 工作线程调用。
+  NodeFields sessionNode(String id) throws Exception {
+    ArrayBlockingQueue<String> result = new ArrayBlockingQueue<>(1);
+    read(data -> result.offer(data == null ? "" : data));
+    String data = result.poll(5, TimeUnit.SECONDS);
+    if (data == null || data.isEmpty()) throw new IOException("node_store_unavailable");
+    JSONArray rows = new JSONArray(data);
+    if (rows.length() > 200) throw new IOException("node_store_invalid");
+    NodeFields match = null;
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.getJSONObject(i);
+      if (!id.equals(row.getString("id"))) continue;
+      if (match != null) throw new IOException("node_duplicate");
+      match = new NodeFields(row.getString("raw"));
+    }
+    if (match == null) throw new IOException("node_missing");
+    return match;
+  }
+
   // 跳过已被替代的快照，写入前先解密核对内容。
   void save(
       final String[][] rows,

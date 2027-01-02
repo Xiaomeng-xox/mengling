@@ -18,6 +18,8 @@ mod doh;
 mod egress;
 mod network;
 mod node_url;
+mod node_ech;
+mod handshake;
 mod policy;
 mod ppl;
 #[cfg(target_os = "linux")]
@@ -143,7 +145,7 @@ impl H2Credit {
 // Linux TCP_INFO is an observation of the outer TCP carrier, not an estimate
 // of available link capacity. RTT is in microseconds; bytes_received includes TLS.
 #[cfg(target_os = "linux")]
-fn tcp_receive_sample(fd: std::os::fd::RawFd) -> Option<(u64, u32, Option<(u32, u32)>)> {
+fn tcp_info(fd: std::os::fd::RawFd) -> Option<(libc::tcp_info, usize)> {
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     let result = unsafe {
@@ -155,14 +157,18 @@ fn tcp_receive_sample(fd: std::os::fd::RawFd) -> Option<(u64, u32, Option<(u32, 
             &mut len,
         )
     };
-    if result != 0
-        || (len as usize)
-            < std::mem::offset_of!(libc::tcp_info, tcpi_bytes_received) + std::mem::size_of::<u64>()
+    (result == 0).then_some((info, len as usize))
+}
+
+#[cfg(target_os = "linux")]
+fn tcp_receive_sample(fd: std::os::fd::RawFd) -> Option<(u64, u32, Option<(u32, u32)>)> {
+    let (info, len) = tcp_info(fd)?;
+    if len < std::mem::offset_of!(libc::tcp_info, tcpi_bytes_received) + std::mem::size_of::<u64>()
         || info.tcpi_rtt == 0
     {
         return None;
     }
-    let counters = (len as usize
+    let counters = (len
         >= std::mem::offset_of!(libc::tcp_info, tcpi_data_segs_out) + std::mem::size_of::<u32>())
     .then_some((info.tcpi_data_segs_out, info.tcpi_total_retrans));
     Some((info.tcpi_bytes_received, info.tcpi_rtt, counters))
@@ -248,6 +254,7 @@ struct Config {
     #[serde(alias = "server_id")]
     database_label: String,
     devices_file: String,
+    node_ech: Option<node_ech::Settings>,
     cert_file: String,
     key_file: String,
     #[serde(default)]
@@ -729,7 +736,7 @@ async fn request(
 async fn connection(
     socket: TcpStream,
     ip: IpAddr,
-    accept: TlsAcceptor,
+    accept: node_ech::Listener,
     state: Arc<State>,
     settings: H2Settings,
     fallback_web_origin: Option<SocketAddr>,
@@ -741,27 +748,11 @@ async fn connection(
     let _ = socket.set_nodelay(true);
     #[cfg(target_os = "linux")]
     let tcp_fd = std::os::fd::AsRawFd::as_raw_fd(&socket);
-    let tls = timeout(Duration::from_secs(8), accept.accept(socket))
-        .await
-        .context("tls_timeout")?
-        .context("tls_accept")?;
-    let conn = &tls.get_ref().1;
-    if let Some(group) = conn.negotiated_key_exchange_group() {
-        if group.name() == rustls::NamedGroup::X25519MLKEM768 {
-            diagnostic::event("INFO carrier stage=tls_negotiated group=X25519MLKEM768".into());
-        } else {
-            diagnostic::event("INFO carrier stage=tls_negotiated group=other".into());
-        }
-    } else {
-        diagnostic::event("INFO carrier stage=tls_negotiated group=unavailable".into());
-    }
-    if let Some(origin) = fallback_web_origin
-        .filter(|_| conn.alpn_protocol() == Some(b"http/1.1") || conn.alpn_protocol().is_none())
-    {
-        return website::http1(tls, ip, origin).await;
-    }
-    ensure!(conn.alpn_protocol() == Some(b"h2"), "ALPN");
-    let binding = conn.export_keying_material([0u8; 32], LABEL, None)?;
+    let (tls,binding) = timeout(Duration::from_secs(8), accept.accept(socket))
+        .await.context("tls_timeout")?.context("tls_accept")?;
+    let Some(binding) = binding else {
+        return website::http1(tls, ip, fallback_web_origin.context("ALPN")?).await;
+    };
     #[cfg(target_os = "linux")]
     let pressured = state.relay_overload.growth_blocked();
     #[cfg(not(target_os = "linux"))]
@@ -1190,7 +1181,11 @@ async fn main() -> Result<()> {
             && cfg.database_label.len() <= 256,
         "invalid database_label"
     );
+    let ech = cfg.node_ech.as_ref().map(|e| e.load(cfg.public_host.as_deref())).transpose()?;
     if args.len() == 2 && args[1] == "check-config" {
+        if let Some(e) = &ech {
+            e.acceptor(&cfg.cert_file,&cfg.key_file,cfg.require_hybrid_kem,false)?;
+        }
         check_config(&cfg)?;
         println!("configuration OK (static checks only)");
         return Ok(());
@@ -1235,7 +1230,8 @@ async fn main() -> Result<()> {
             )?),
             None => None,
         };
-        println!("{}", link.context("public_host required")?);
+        let link = link.context("public_host required")?;
+        println!("{}", match &ech { Some(e) => e.link(&link)?, None => link });
         return Ok(());
     }
     if args.len() > 1 {
@@ -1293,7 +1289,11 @@ async fn main() -> Result<()> {
         "public static website fallback={}",
         fallback_web_origin.is_some()
     );
-    let accept = TlsAcceptor::from(Arc::new(tls));
+    let accept = match &ech {
+        Some(e) => node_ech::Listener::Encrypted(Arc::new(e.acceptor(
+            &cfg.cert_file, &cfg.key_file, cfg.require_hybrid_kem, fallback_web_origin.is_some())?)),
+        None => node_ech::Listener::Plain(TlsAcceptor::from(Arc::new(tls))),
+    };
     #[cfg(target_os = "linux")]
     let vpn = cfg
         .vpn
@@ -1364,7 +1364,11 @@ async fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         relay_udp_jobs: Arc::new(Semaphore::new(effective_capacity.udp_total)),
     });
-    let listener = TcpListener::bind(cfg.listen_addr).await?;
+    let listener = Arc::new(TcpListener::bind(cfg.listen_addr).await?);
+    #[cfg(target_os = "linux")]
+    if !state.monitor_devices.is_empty() {
+        let _ = state.counters.listener.set(Arc::downgrade(&listener));
+    }
     #[cfg(target_os = "linux")]
     if state.relay_udp_enabled {
         diagnostic::event(format!(
@@ -1445,9 +1449,11 @@ async fn main() -> Result<()> {
         {
             let result = h3_listener::run(
                 h3_addr,
+                cfg.public_port,
                 &cfg.cert_file,
                 &cfg.key_file,
                 cfg.require_hybrid_kem,
+                ech.as_ref(),
                 &state,
                 &slots,
                 &unauth_slots,
@@ -1468,6 +1474,10 @@ async fn main() -> Result<()> {
     };
     let mut h3_driver = Box::pin(h3_driver);
     let mut connections = tokio::task::JoinSet::new();
+    #[cfg(target_os = "linux")]
+    if state.relay_enabled && state.relay_ipv6_enabled {
+        tokio::spawn(egress::refresh_ipv6());
+    }
     let mut cleanup = tokio::time::interval(Duration::from_secs(15));
     cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

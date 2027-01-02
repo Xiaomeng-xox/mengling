@@ -10,6 +10,10 @@
 #include <sys/eventfd.h>
 #include "quiche.h"
 
+// Both functions are linked from the same quiche build that owns the connection.
+extern bool ml_quiche_set_ech(quiche_conn *, const uint8_t *, size_t);
+extern bool ml_quiche_ech_accepted(quiche_conn *);
+
 #define JNI(name) Java_com_example_mengling_H3Lane_##name
 #define MTU 1350
 #define DGRAM_SEND_CAPACITY 128
@@ -26,9 +30,12 @@ struct lane {
     size_t pinlen;
     char authority[320], binding[65], authorization[72];
     jmethodID event;
-    int requested;
+    int requested, open_blocked;
+    uint64_t next_stream;
+    ssize_t blocked_capacity;
     uint8_t out[MTU];
     size_t pending;
+    bool ech_required;
     int sent_initial, saw_peer, init_failed;
     unsigned transient_errors;
     int64_t at, deadline, next_wake;
@@ -60,8 +67,8 @@ static int copy_string(JNIEnv *e, jstring x, char *dst, size_t size) {
     (*e)->ReleaseStringUTFChars(e, x, v);
     return n > 0 && n < size;
 }
-JNIEXPORT jlong JNICALL JNI(createBound)(JNIEnv *e, jclass cls, jint fd, jstring host, jstring authority,
-                                    jbyteArray pin, jbyteArray cid, jboolean hybrid, jstring ticket) {
+JNIEXPORT jlong JNICALL JNI(createBoundEch)(JNIEnv *e, jclass cls, jint fd, jstring host, jstring authority,
+                                    jbyteArray pin, jbyteArray cid, jboolean hybrid, jstring ticket, jbyteArray ech) {
     struct lane *s = calloc(1, sizeof *s);
     if (!s)
         return 0;
@@ -116,6 +123,14 @@ JNIEXPORT jlong JNICALL JNI(createBound)(JNIEnv *e, jclass cls, jint fd, jstring
                           (struct sockaddr *)&s->remote, s->rlen, c);
     if (!s->q)
         goto fail;
+    if (ech) {
+        uint8_t bytes[1024];
+        jsize n = (*e)->GetArrayLength(e, ech);
+        if (n < 7 || n > (jsize)sizeof bytes) goto fail;
+        (*e)->GetByteArrayRegion(e, ech, 0, n, (jbyte *)bytes);
+        if ((*e)->ExceptionCheck(e) || !ml_quiche_set_ech(s->q, bytes, (size_t)n)) goto fail;
+        s->ech_required = true;
+    }
     quiche_config_free(c);
     return (jlong)(intptr_t)s;
 fail:
@@ -194,6 +209,7 @@ static int drive(JNIEnv *e, jobject obj, struct lane *s) {
     if (!quiche_conn_is_established(s->q))
         return 1;
     if (!s->h) {
+        if (s->ech_required && !ml_quiche_ech_accepted(s->q)) return 0;
         const uint8_t *der = NULL, *proto = NULL;
         size_t len = 0, pn = 0;
         quiche_conn_peer_cert(s->q, &der, &len);
@@ -235,13 +251,39 @@ static int drive(JNIEnv *e, jobject obj, struct lane *s) {
                 memcpy(s->binding, r.bind, sizeof r.bind);
             } else
                 state = ok && r.capsule ? 1 : -1;
-        } else if (type == QUICHE_H3_EVENT_GOAWAY || type == QUICHE_H3_EVENT_DATA) {
-            quiche_h3_event_free(ev);
-            return 0;
+        } else if (type == QUICHE_H3_EVENT_GOAWAY) {
+            if (!s->binding[0]) {
+                quiche_h3_event_free(ev);
+                return 0;
+            }
+            state = 3;
+        } else if (type == QUICHE_H3_EVENT_DATA) {
+            if (!id) {
+                quiche_h3_event_free(ev);
+                return 0;
+            }
+            uint8_t chunk[4096];
+            ssize_t n;
+            while ((n = quiche_h3_recv_body(s->h, s->q, id, chunk, sizeof chunk)) > 0) {
+                jbyteArray data = (*e)->NewByteArray(e, n);
+                if (!data) {
+                    quiche_h3_event_free(ev);
+                    return 0;
+                }
+                (*e)->SetByteArrayRegion(e, data, 0, n, (jbyte *)chunk);
+                (*e)->CallVoidMethod(e, obj, event, (jlong)id, (jint)4, data);
+                (*e)->DeleteLocalRef(e, data);
+                if ((*e)->ExceptionCheck(e)) {
+                    quiche_h3_event_free(ev);
+                    return 0;
+                }
+            }
+            if (n < 0 && n != QUICHE_H3_ERR_DONE)
+                state = -1;
         } else if (type == QUICHE_H3_EVENT_RESET || type == QUICHE_H3_EVENT_FINISHED)
             state = -1;
         quiche_h3_event_free(ev);
-        if (state && id) {
+        if (state && (id || state == 3)) {
             (*e)->CallVoidMethod(e, obj, event, (jlong)id, (jint)state, NULL);
             if ((*e)->ExceptionCheck(e))
                 return 0;
@@ -256,6 +298,18 @@ static int drive(JNIEnv *e, jobject obj, struct lane *s) {
             return 0;
         memset(s->authorization, 0, sizeof s->authorization);
         s->requested = 1;
+        s->next_stream = 4;
+    }
+    if (s->open_blocked) {
+        int available = s->open_blocked == QUICHE_H3_TRANSPORT_ERR_STREAM_LIMIT
+            ? quiche_conn_peer_streams_left_bidi(s->q) > 0
+            : quiche_conn_stream_capacity(s->q, s->next_stream) > s->blocked_capacity;
+        if (available) {
+            s->open_blocked = 0;
+            (*e)->CallVoidMethod(e, obj, event, (jlong)0, (jint)5, NULL);
+            if ((*e)->ExceptionCheck(e))
+                return 0;
+        }
     }
     uint8_t buf[MTU];
     ssize_t n;
@@ -373,7 +427,18 @@ JNIEXPORT jlong JNICALL JNI(connectUdp)(JNIEnv *e, jclass cls, jlong ptr, jstrin
                                   HDR(":scheme", "https"),   HDR(":authority", s->authority),
                                   HDR(":path", p),           HDR("capsule-protocol", "?1"),
                                   HDR("x-ml-ticket", t)};
-    return quiche_h3_send_request(s->h, s->q, headers, 7, false);
+    int64_t id = quiche_h3_send_request(s->h, s->q, headers, 7, false);
+    if (id == QUICHE_H3_ERR_STREAM_BLOCKED || id == QUICHE_H3_TRANSPORT_ERR_STREAM_LIMIT) {
+        s->open_blocked = (int)id;
+        if (id == QUICHE_H3_ERR_STREAM_BLOCKED)
+            s->blocked_capacity = quiche_conn_stream_capacity(s->q, s->next_stream);
+        return id == QUICHE_H3_ERR_STREAM_BLOCKED ? -2 : -3;
+    }
+    if (id >= 0) {
+        s->next_stream = (uint64_t)id + 4;
+        s->open_blocked = 0;
+    }
+    return id < 0 ? -1 : id;
 }
 JNIEXPORT jint JNICALL JNI(sendSlots)(JNIEnv *e, jclass cls, jlong ptr) {
     (void)e;

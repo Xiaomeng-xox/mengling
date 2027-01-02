@@ -129,6 +129,7 @@ final class HealthMonitor implements AutoCloseable {
             + frames
             + (s == null ? "" : "\n" + s.healthSummary())
             + (lanes == null ? "" : "\n" + lanes.healthSummary());
+    f.healthDetailAt = SystemClock.elapsedRealtime();
     Diagnostics.health("frames", frames);
     if (s != null) Diagnostics.health("socks", s.healthSummary());
     if (lanes != null) Diagnostics.health("lanes", lanes.healthSummary());

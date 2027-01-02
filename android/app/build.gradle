@@ -15,14 +15,16 @@ android {
 
     defaultConfig {
         applicationId "com.example.mengling"
-        minSdkVersion 24  
+        if (project.hasProperty("mlEchProbe")) {
+            testInstrumentationRunner "com.example.mengling.EchProbe"
+        }
+        minSdkVersion 24
         targetSdkVersion 37
-        multiDexEnabled true 
+        multiDexEnabled true
         versionCode 27
         versionName "1.02"
     }
 
-   
     externalNativeBuild { cmake { path file("src/main/cpp/CMakeLists.txt") } }
     sourceSets {
         main { jniLibs.srcDirs = ["src/main/jniLibs"] }

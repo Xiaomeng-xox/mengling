@@ -95,7 +95,19 @@ final class HealthCounters {
     } while (!values.compareAndSet(i, old, n));
   }
 
+  private final AtomicLongArray connects = new AtomicLongArray(3);
+
+  static void tcpFinished(java.io.IOException failure) {
+    HealthCounters counters = current;
+    if (counters == null) return;
+    counters.connects.incrementAndGet(failure == null ? 0
+        : failure instanceof java.net.SocketTimeoutException ? 2 : 1);
+  }
+
   String uiTiming() {
+    long timeouts = connects.get(2);
+    long failed = connects.get(1) + timeouts;
+    long total = connects.get(0) + failed;
     return "批处理  " + values.get(24) + " 次 · 排队至少 50 ms  " + values.get(27) + " 次"
         + "\nH2 写入峰值 "
         + values.get(43)
@@ -110,7 +122,9 @@ final class HealthCounters {
         + " · UDP 反馈 "
         + values.get(39)
         + " · 限速等待次数 "
-        + values.get(49);
+        + values.get(49)
+        + "\n节点 TCP 建连失败  " + failed + " / " + total + " · "
+        + LinkQuality.percent(failed, total) + " · 其中超时 " + timeouts;
   }
 
   String summary() {

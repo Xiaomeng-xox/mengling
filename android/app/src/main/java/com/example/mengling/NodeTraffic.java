@@ -77,6 +77,6 @@ final class NodeTraffic {
       u = p.getLong(id + "_up", 0);
       d = p.getLong(id + "_down", 0);
     }
-    return "↑ " + FlowStats.format(u) + "    ↓ " + FlowStats.format(d);
+    return "累计 ↑ " + FlowStats.format(u) + "    ↓ " + FlowStats.format(d);
   }
 }

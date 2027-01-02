@@ -243,7 +243,8 @@ final class EncryptedDns {
             || "direct_guard".equals(failure.getMessage())) throw failure;
       }
     }
-    if ((!(factory instanceof PoolOwner) || ((PoolOwner) factory).dotAllowed())
+    if (!profile.customEndpoints
+        && (!(factory instanceof PoolOwner) || ((PoolOwner) factory).dotAllowed())
         && ("cloudflare-dns.com".equals(profile.host)
             || "dns.cloudflare.com".equals(profile.host))) {
       for (int i = 0; i < 2; i++) {

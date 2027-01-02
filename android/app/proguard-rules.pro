@@ -10,3 +10,8 @@
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
+
+# Conscrypt 2.10 invokes this per-context policy callback by its public name.
+-keep class com.example.mengling.EchTrust {
+    public org.conscrypt.NetworkSecurityPolicy getNetworkSecurityPolicy();
+}

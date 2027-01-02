@@ -154,6 +154,45 @@ pub fn approved(db: &Connection, id: &str) -> Result<Keys> {
         },
     )?)
 }
+const PERMANENT: i64 = 253402300799;
+
+fn grant(db: &Connection, id: &str, ttl: &str, mode: &str, preview: bool) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let (prior, now): (Option<i64>, i64) = tx.query_row(
+        "SELECT expiry,unixepoch() FROM devices WHERE id=? AND state!='revoked'",
+        [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?.context("unknown or revoked device")?;
+    let end = if ttl == "permanent" {
+        PERMANENT
+    } else {
+        let seconds = humantime::parse_duration(ttl)?.as_secs();
+        ensure!((1..=31536000).contains(&seconds), "duration must be 1s to 365d");
+        let start = if mode == "extend" { now.max(prior.unwrap_or(now)) } else { now };
+        let end = start + seconds as i64;
+        ensure!(end < PERMANENT, "永久授权无需追加，缩短有效期请明确选择重设");
+        ensure!(mode == "reset-expiry" || end >= prior.unwrap_or(0),
+            "授权将缩短，请使用 extend 追加或 reset-expiry 明确重设");
+        end
+    };
+    let label = |value: Option<i64>| -> rusqlite::Result<String> {
+        match value {
+            None => Ok("未授权".into()),
+            Some(PERMANENT) => Ok("永久".into()),
+            Some(ts) => tx.query_row("SELECT datetime(?,'unixepoch')||' UTC'", [ts], |r| r.get(0)),
+        }
+    };
+    println!("设备 {id}  {} → {}", label(prior)?, label(Some(end))?);
+    if end < prior.unwrap_or(0) {
+        println!("注意：此操作将缩短原有授权期限。");
+    }
+    if !preview {
+        ensure!(tx.execute("UPDATE devices SET state='authorized',expiry=? WHERE id=? AND state!='revoked'",
+            params![end,id])? == 1, "unknown or revoked device");
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn admin(db: &Connection, args: &[String]) -> Result<()> {
     db.execute(
         "DELETE FROM devices WHERE state='pending' AND created<=unixepoch()-86400",
@@ -200,18 +239,12 @@ pub fn admin(db: &Connection, args: &[String]) -> Result<()> {
                 );
             }
         }
-        [op, id, ttl] if op == "approve" && valid(id) && ttl == "permanent" => {
-            ensure!(db.execute("UPDATE devices SET state='authorized',expiry=253402300799 WHERE id=? AND state!='revoked'",[id])?==1,"unknown or revoked device");
-            println!("approved {id} permanently");
+        [op, id, ttl] if valid(id) && matches!(op.as_str(), "approve" | "extend" | "reset-expiry") => {
+            grant(db, id, ttl, op, false)?;
         }
-        [op, id, ttl] if op == "approve" && valid(id) => {
-            let seconds = humantime::parse_duration(ttl)?.as_secs();
-            ensure!(
-                (1..=31536000).contains(&seconds),
-                "duration must be 1s to 365d"
-            );
-            ensure!(db.execute("UPDATE devices SET state='authorized',expiry=unixepoch()+? WHERE id=? AND state!='revoked'",params![seconds,id])?==1,"unknown or revoked device");
-            println!("approved {id} for {seconds}s");
+        [op, mode, id, ttl] if op == "preview-grant" && valid(id)
+            && matches!(mode.as_str(), "extend" | "reset-expiry") => {
+            grant(db, id, ttl, mode, true)?;
         }
         [op, id] if op == "revoke" && valid(id) => {
             ensure!(
@@ -224,7 +257,7 @@ pub fn admin(db: &Connection, args: &[String]) -> Result<()> {
             println!("revoked {id}");
         }
         _ => anyhow::bail!(
-            "expected list | approve ID 24h | revoke ID | registration open | registration close | registration status"
+            "expected list | approve ID 24h | extend ID 24h | reset-expiry ID 24h | revoke ID | registration open | registration close | registration status"
         ),
     }
     Ok(())
@@ -322,14 +355,10 @@ pub fn node_auth_id(db: &Connection, key: Option<&str>) -> Result<String> {
     Ok(value)
 }
 
-
 // Called only after both possession proofs have been verified.
 pub fn status(db: &Connection, id: &str, k: &Keys) -> Result<String> {
     Ok(db.query_row("SELECT CASE WHEN state='authorized' AND (expiry IS NULL OR expiry<=unixepoch()) THEN 'expired' ELSE state END FROM devices WHERE id=?1 AND ec=?2 AND pq=?3",params![id,k.ec,k.pq], |r| r.get(0))?)
 }
-
-
-
 
 // SQLite owns the credit. Workers may spend only committed reservations.
 fn quota_schema(db: &Connection) -> Result<()> {
@@ -341,7 +370,13 @@ fn quota_schema(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS traffic_audit(
         seq INTEGER PRIMARY KEY, at INTEGER NOT NULL DEFAULT(unixepoch()),
         owner TEXT NOT NULL, action TEXT NOT NULL, cap INTEGER, period TEXT, prior_spent INTEGER);
-        CREATE INDEX IF NOT EXISTS traffic_by_owner ON traffic_audit(owner,seq);",
+        CREATE INDEX IF NOT EXISTS traffic_by_owner ON traffic_audit(owner,seq);
+        CREATE TRIGGER IF NOT EXISTS remove_pending_budget AFTER DELETE ON devices
+        WHEN OLD.state='pending'
+        BEGIN DELETE FROM traffic_budget WHERE owner='device:'||OLD.id; END;
+        CREATE TRIGGER IF NOT EXISTS clear_legacy_pending_budget AFTER INSERT ON devices
+        WHEN NEW.state='pending'
+        BEGIN DELETE FROM traffic_budget WHERE owner='device:'||NEW.id; END;",
     )?;
     Ok(())
 }
@@ -478,5 +513,67 @@ pub fn reserve(
     Ok((amount, reset, rev))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn grants_and_pending_budgets() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE devices(id TEXT PRIMARY KEY, state TEXT, expiry INTEGER, created INTEGER);
+            INSERT INTO devices VALUES('a','authorized',unixepoch()+2592000,unixepoch());
+            INSERT INTO devices VALUES('b','pending',NULL,unixepoch()-86401);")?;
+        quota_schema(&db)?;
+        db.execute_batch("INSERT INTO traffic_budget VALUES('device:b',100,0,'auth',0),
+            ('total',500,1,'auth',0),('device:a',200,10,'auth',0);")?;
+        let expiry = || db.query_row("SELECT expiry FROM devices WHERE id='a'", [], |r| r.get::<_,i64>(0));
+        let before = expiry()?;
+        grant(&db, "a", "24h", "extend", true)?;
+        assert_eq!(expiry()?, before);
+        grant(&db, "a", "24h", "extend", false)?;
+        assert_eq!(expiry()?, before + 86400);
+        grant(&db, "a", "permanent", "approve", false)?;
+        assert!(grant(&db, "a", "24h", "approve", false).is_err());
+        assert!(grant(&db, "a", "24h", "extend", false).is_err());
+        assert_eq!(expiry()?, PERMANENT);
+        grant(&db, "a", "24h", "reset-expiry", false)?;
+        assert!(expiry()? < before);
+        admin(&db, &["revoke".into(), "a".into()])?;
+        assert!(grant(&db, "a", "24h", "extend", false).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM traffic_budget", [], |r| r.get::<_,i64>(0))?, 2);
+        assert_eq!(quota_view(&db, "device:a")?.as_array().unwrap().len(), 2);
+        Ok(())
+    }
 
+    #[test]
+    fn revocation_and_expiry_end_access() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.sqlite3", hex::encode(crate::random()?)));
+        let db = open(path.to_str().unwrap(), "test")?;
+        let keys = Keys {
+            ec: vec![1],
+            pq: vec![2],
+        };
+        db.execute(
+            "INSERT INTO devices(id,ec,pq,state,expiry)
+                    VALUES ('test',?1,?2,'authorized',unixepoch()+3600)",
+            params![keys.ec, keys.pq],
+        )?;
+        assert!(is_approved(&db, "test"));
+        assert!(remaining(&db, "test")? > 0);
+        assert!(approved(&db, "test").is_ok());
+        db.execute("UPDATE devices SET expiry=unixepoch()", [])?;
+        for expected in ["expired", "revoked"] {
+            if expected == "revoked" {
+                db.execute("UPDATE devices SET expiry=unixepoch()+3600", [])?;
+                admin(&db, &["revoke".into(), "test".into()])?;
+            }
+            assert_eq!(status(&db, "test", &keys)?, expected);
+            assert!(!is_approved(&db, "test"));
+            assert!(remaining(&db, "test").is_err());
+            assert!(approved(&db, "test").is_err());
+        }
+        drop(db);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}

@@ -121,6 +121,10 @@ final class RouteOverlay {
             fold.setText(expanded ? "收起" : "展开");
             stats.overlayCapture(expanded);
             if (expanded) rates.reset();
+            else {
+              totals.setText("");
+              targets.setText("");
+            }
           }
         });
     exit.setOnClickListener(
@@ -181,7 +185,13 @@ final class RouteOverlay {
             close();
             return;
           }
-          if (expanded) {
+          if (expanded && !MengVpnService.panelConnected(stats)) {
+            rates.reset();
+            stats.overlayCapture(false);
+            totals.setText("等待连接恢复");
+            targets.setText("");
+          } else if (expanded) {
+            stats.overlayCapture(true);
             rates.sample(stats, SystemClock.elapsedRealtime());
             totals.setText(rates.label(stats));
             targets.setText(stats.overlayHistory());

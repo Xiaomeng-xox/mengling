@@ -76,7 +76,8 @@ public final class AuthClient {
   }
   private volatile boolean relayRepair = true;
   private volatile boolean relayDraining;
-  private volatile long lastCarrierAuth;
+  private volatile long lastCarrierAuth = -1;
+  private final java.util.function.LongSupplier elapsed;
   private volatile boolean closed;
 
   static class AuthDenied extends IOException {
@@ -123,9 +124,30 @@ public final class AuthClient {
     }
   }
 
+  boolean ownsCarrier(Socket expected) {
+    synchronized (carrierState) {
+      return expected != null && relayCarrier == expected && carrierReady();
+    }
+  }
+
+  // The server grants 30 minutes. Start counting before the Verify round trip.
+  // Existing streams keep their own lifetime; this guard is for new requests.
+  static final long RENEW_NS = TimeUnit.MINUTES.toNanos(20);
+  static final long PERMIT_NS = TimeUnit.MINUTES.toNanos(30);
+
+  static boolean permitCurrent(long elapsed) {
+    return elapsed >= 0 && elapsed < PERMIT_NS;
+  }
+
+  private long permitAge() {
+    long start = lastCarrierAuth;
+    return start < 0 ? -1 : elapsed.getAsLong() - start;
+  }
+
   boolean carrierReady() {
     Socket s = relayCarrier;
-    return !closed && !relayRepair && !relayDraining && s != null && !s.isClosed();
+    return !closed && !relayRepair && !relayDraining && s != null && !s.isClosed()
+        && permitCurrent(permitAge());
   }
 
   boolean carrierDraining() {
@@ -134,9 +156,7 @@ public final class AuthClient {
   }
 
   boolean renewalDue() {
-    return !carrierReady()
-        || android.os.SystemClock.elapsedRealtimeNanos() - lastCarrierAuth
-            >= TimeUnit.MINUTES.toNanos(20);
+    return !carrierReady() || permitAge() >= RENEW_NS;
   }
 
   void requireCarrierAuth() {
@@ -154,7 +174,7 @@ public final class AuthClient {
         report = !relayRepair;
         relayRepair = true;
         relayDraining = false;
-      } else if ("ConnectionShutdownException".equals(e.getClass().getSimpleName())) {
+      } else if (e instanceof okhttp3.internal.http2.ConnectionShutdownException) {
         report = !relayDraining;
         relayDraining = true;
       }
@@ -185,6 +205,17 @@ public final class AuthClient {
 
   AuthClient(javax.net.SocketFactory protectedSockets, okhttp3.Dns pinnedDns, boolean requireHybrid)
       throws Exception {
+    this(protectedSockets, pinnedDns, requireHybrid, null);
+  }
+
+  AuthClient(javax.net.SocketFactory protectedSockets, okhttp3.Dns pinnedDns,
+      boolean requireHybrid, byte[] ech) throws Exception {
+    this(protectedSockets, pinnedDns, requireHybrid, ech, android.os.SystemClock::elapsedRealtimeNanos);
+  }
+
+  AuthClient(javax.net.SocketFactory protectedSockets, okhttp3.Dns pinnedDns,
+      boolean requireHybrid, byte[] ech, java.util.function.LongSupplier clock) throws Exception {
+    elapsed = clock;
     Provider conscrypt = Conscrypt.newProvider();
 
     /*
@@ -213,10 +244,11 @@ public final class AuthClient {
 
     SSLContext sslContext = SSLContext.getInstance("TLS", conscrypt);
 
-    sslContext.init(null, new TrustManager[] {trustManager}, null);
+    sslContext.init(null, new TrustManager[] {ech == null ? trustManager : new EchTrust(trustManager)}, null);
+    if (ech != null) EchTrust.verifyPolicy(sslContext);
 
     SSLSocketFactory alpnSocketFactory =
-        new AlpnConscryptSocketFactory(sslContext.getSocketFactory(), requireHybrid);
+        new AlpnConscryptSocketFactory(sslContext.getSocketFactory(), requireHybrid, ech);
 
     ConnectionSpec tls13 =
         new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
@@ -297,82 +329,7 @@ public final class AuthClient {
                     final String stage = call.request().tag(String.class);
                     final Observer sink = observer;
                     if (call.request().url().encodedPath().startsWith("/v3/relay/")) {
-                      final WireTrace trace =
-                          stage == null || sink == null ? null : new WireTrace(stage, sink);
-                      return new okhttp3.EventListener() {
-                        private Socket transport;
-
-                        @Override
-                        public void connectionAcquired(okhttp3.Call c, Connection connection) {
-                          transport = connection.socket();
-                        }
-
-                        @Override
-                        public void callStart(okhttp3.Call c) {
-                          if (trace != null) trace.callStart(c);
-                        }
-
-                        @Override
-                        public void dnsStart(okhttp3.Call c, String name) {
-                          if (trace != null) trace.dnsStart(c, name);
-                        }
-
-                        @Override
-                        public void dnsEnd(
-                            okhttp3.Call c,
-                            String name,
-                            java.util.List<java.net.InetAddress> addresses) {
-                          if (trace != null) trace.dnsEnd(c, name, addresses);
-                        }
-
-                        @Override
-                        public void connectStart(
-                            okhttp3.Call c,
-                            java.net.InetSocketAddress endpoint,
-                            java.net.Proxy proxy) {
-                          if (trace != null) trace.connectStart(c, endpoint, proxy);
-                        }
-
-                        @Override
-                        public void connectEnd(
-                            okhttp3.Call c,
-                            java.net.InetSocketAddress endpoint,
-                            java.net.Proxy proxy,
-                            Protocol protocol) {
-                          if (trace != null) trace.connectEnd(c, endpoint, proxy, protocol);
-                        }
-
-                        @Override
-                        public void connectFailed(
-                            okhttp3.Call c,
-                            java.net.InetSocketAddress endpoint,
-                            java.net.Proxy proxy,
-                            Protocol protocol,
-                            IOException error) {
-                          if (trace != null)
-                            trace.connectFailed(c, endpoint, proxy, protocol, error);
-                        }
-
-                        @Override
-                        public void secureConnectStart(okhttp3.Call c) {
-                          if (trace != null) trace.secureConnectStart(c);
-                        }
-
-                        @Override
-                        public void secureConnectEnd(okhttp3.Call c, okhttp3.Handshake handshake) {
-                          if (trace != null) trace.secureConnectEnd(c, handshake);
-                        }
-
-                        @Override
-                        public void responseHeadersEnd(okhttp3.Call c, Response r) {
-                          if (trace != null) trace.responseHeadersEnd(c, r);
-                        }
-
-                        @Override
-                        public void callEnd(okhttp3.Call c) {
-                          if (trace != null) trace.callEnd(c);
-                        }
-
+                      return new WireTrace(stage, sink) {
                         @Override
                         public void callFailed(okhttp3.Call c, IOException e) {
                           // GOAWAY may reject a new stream before connectionAcquired; the request
@@ -381,11 +338,11 @@ public final class AuthClient {
                           if (!c.isCanceled())
                             relayTransportFailed(
                                 transport != null ? transport : c.request().tag(Socket.class), e);
-                          if (trace != null) trace.callFailed(c, e);
+                          super.callFailed(c, e);
                         }
                       };
                     }
-                    return stage == null || sink == null
+                    return HealthCounters.current == null && (stage == null || sink == null)
                         ? okhttp3.EventListener.NONE
                         : new WireTrace(stage, sink);
                   }
@@ -434,10 +391,11 @@ public final class AuthClient {
     observer = value;
   }
 
-  private static final class WireTrace extends okhttp3.EventListener {
+  private static class WireTrace extends okhttp3.EventListener {
     private final String stage;
     private final Observer target;
-    private long started, dns, connect, tls;
+    private long started, dns, connect, tls, headers;
+    Socket transport;
 
     WireTrace(String stage, Observer target) {
       this.stage = stage;
@@ -445,6 +403,7 @@ public final class AuthClient {
     }
 
     private void record(String part, String state, Throwable e, long from) {
+      if (target == null || stage == null) return;
       try {
         target.trace(stage, part, state, e, from == 0 ? -1 : (System.nanoTime() - from) / 1000000L);
       } catch (RuntimeException ignored) {
@@ -482,7 +441,7 @@ public final class AuthClient {
         java.net.InetSocketAddress endpoint,
         java.net.Proxy proxy,
         Protocol protocol) {
-      record("connect", "ok", null, connect);
+      record("connect_total", "ok", null, connect);
     }
 
     @Override
@@ -492,12 +451,15 @@ public final class AuthClient {
         java.net.Proxy proxy,
         Protocol protocol,
         IOException e) {
+      if (tls == 0 && !c.isCanceled()) HealthCounters.tcpFinished(e);
       record(tls == 0 ? "connect" : "tls", "failed", e, tls == 0 ? connect : tls);
     }
 
     @Override
     public void secureConnectStart(okhttp3.Call c) {
       tls = System.nanoTime();
+      if (!c.isCanceled()) HealthCounters.tcpFinished(null);
+      record("tcp_to_tls", "ok", null, connect);
       record("tls", "begin", null, 0);
     }
 
@@ -507,7 +469,20 @@ public final class AuthClient {
     }
 
     @Override
+    public void connectionAcquired(okhttp3.Call c, Connection connection) {
+      transport = connection.socket();
+      if (connection.protocol() == Protocol.HTTP_2)
+        record("h2_ready", connect == 0 ? "reused" : "new", null, started);
+    }
+
+    @Override
+    public void requestHeadersEnd(okhttp3.Call c, Request request) {
+      headers = System.nanoTime();
+    }
+
+    @Override
     public void responseHeadersEnd(okhttp3.Call c, Response response) {
+      if (headers != 0) record("response_headers", "ok", null, headers);
       record("status", "http_" + response.code(), null, started);
     }
 
@@ -602,6 +577,7 @@ public final class AuthClient {
         request.header("x-ml-h3", "bind-v2");
         target = "dns-list-v2";
       }
+      if ("status".equals(kind) && "monitor-v1".equals(target)) request.header("x-ml-h3-stats", "1");
       if (target != null) request.header("x-ml-target", target);
     }
     HealthCounters.api(kind);
@@ -1070,6 +1046,7 @@ public final class AuthClient {
 
       requestConnection.remove();
 
+      long verifyStarted = elapsed.getAsLong();
       Response verifyResponse = client.newCall(verifyHttpRequest).execute();
 
       try {
@@ -1100,8 +1077,10 @@ public final class AuthClient {
         if (verifyResponse.code() == 204) {
           synchronized (carrierState) {
             if (closed) throw new IOException("closed");
+            if (!permitCurrent(elapsed.getAsLong() - verifyStarted))
+              throw new IOException("auth_result_expired");
+            lastCarrierAuth = verifyStarted;
             relayCarrier = carrierSocket;
-            lastCarrierAuth = android.os.SystemClock.elapsedRealtimeNanos();
             relayRepair = false;
             relayDraining = false;
             String g = verifyResponse.header("x-ml-grant");
@@ -1304,7 +1283,10 @@ public final class AuthClient {
     private final SSLSocketFactory delegate;
     private final boolean requireHybrid;
 
-    AlpnConscryptSocketFactory(SSLSocketFactory delegate, boolean requireHybrid) {
+    private final byte[] ech;
+
+    AlpnConscryptSocketFactory(SSLSocketFactory delegate, boolean requireHybrid, byte[] ech) {
+      this.ech = ech == null ? null : ech.clone();
 
       if (delegate == null) {
         throw new IllegalArgumentException("delegate == null");
@@ -1333,6 +1315,7 @@ public final class AuthClient {
       }
 
       try {
+        if (ech != null) Conscrypt.setEchConfigList(sslSocket, ech.clone());
         Conscrypt.setApplicationProtocols(sslSocket, new String[] {"h2"});
         if (requireHybrid) {
           // Public Conscrypt 2.6.1 API: restrict the actual offered named groups.

@@ -37,7 +37,9 @@ final class Diagnostics {
   private static final String APP_PREFIX = "com.example.mengling.";
   private static final AtomicInteger LOST = new AtomicInteger();
   private static final AtomicInteger CRASH_ACTIVE = new AtomicInteger();
-  private static final Handler MAIN = new Handler(Looper.getMainLooper());
+  private static final class UiThread {
+    static final Handler MAIN = new Handler(Looper.getMainLooper());
+  }
   private static final ThreadPoolExecutor DISK =
       new ThreadPoolExecutor(
           1,
@@ -175,7 +177,7 @@ final class Diagnostics {
                 boolean reported = false;
                 while (foreground && generation == watchGeneration) {
                   if (pending.compareAndSet(false, true)) {
-                    if (!MAIN.post(
+                    if (!UiThread.MAIN.post(
                         new Runnable() {
                           @Override
                           public void run() {
@@ -285,8 +287,12 @@ final class Diagnostics {
     }
     if (error instanceof java.io.IOException) {
       String m = error.getMessage();
+      if ("dns_overloaded".equals(m) || "h3_control_unavailable".equals(m)) return m;
       if ("local_doh_cooldown".equals(m)) return "local_doh_cooldown";
       if ("local_doh_unavailable".equals(m)) return "local_doh_unavailable";
+      if ("relay_carrier_draining".equals(m) || "tcp_open_timeout".equals(m)
+          || "h3_stream_limit".equals(m) || "h3_stream_blocked".equals(m)
+          || "h3_open_cancelled".equals(m)) return m;
       if ("relay_carrier_changed".equals(m)) return "carrier_changed";
       if ("udp_carrier_unavailable".equals(m)) return "udp_carrier_unavailable";
       if ("udp_frame_size".equals(m)) return "udp_frame_size";
@@ -296,7 +302,7 @@ final class Diagnostics {
           || "frame_receive_padding_rate".equals(m)
           || "frame_receive_padding_capacity".equals(m)
           || "relay_frame_mismatch".equals(m)) return m;
-      if ("ConnectionShutdownException".equals(error.getClass().getSimpleName()))
+      if (error instanceof okhttp3.internal.http2.ConnectionShutdownException)
         return "h2_carrier_shutdown";
       if ("udp_upload_capacity".equals(m)) return "udp_upload_capacity";
       if ("auth_proof_rejected".equals(m)) return "auth_proof_rejected";
@@ -708,6 +714,12 @@ final class Diagnostics {
     if (!from.renameTo(to)) throw new java.io.IOException("diagnostic replace failed");
   }
 
+  private static final AtomicLong[] changes = {new AtomicLong(), new AtomicLong(), new AtomicLong()};
+
+  static long revision(int mode) {
+    return changes[mode].get();
+  }
+
   private static void writeBytes(File path, String line, boolean append)
       throws java.io.IOException {
     FileOutputStream out = new FileOutputStream(path, append);
@@ -716,6 +728,10 @@ final class Diagnostics {
     } finally {
       out.close();
     }
+    String file = path.getName();
+    if ("critical.log".equals(file)) changes[0].incrementAndGet();
+    else if ("events.log".equals(file)) changes[1].incrementAndGet();
+    else if ("health.log".equals(file)) changes[2].incrementAndGet();
   }
 
   interface Snapshot {
@@ -740,6 +756,7 @@ final class Diagnostics {
                         & delete(new File(dir, "fatal.tmp"));
                 for (int i = 0; i < CRITICAL_FILES; i++) ok = delete(criticalFile(dir, i)) & ok;
                 ok = delete(new File(dir, "health.log")) & delete(new File(dir, "health.old")) & ok;
+                for (AtomicLong change : changes) change.incrementAndGet();
                 LOST.set(0);
                 CRITICAL_LOST.set(0);
                 HEALTH_LOST.set(0);
@@ -770,12 +787,21 @@ final class Diagnostics {
 
   // Match before truncating the preview, so a startup event survives a busy session.
   static void search(final int mode, final String text, final Snapshot callback) {
+    search(mode, text, false, callback, callback);
+  }
+
+  static void forClipboard(int mode, String text, Snapshot records, Snapshot error) {
+    search(mode, text, true, records, error);
+  }
+
+  private static void search(final int mode, final String text, final boolean share,
+      final Snapshot callback, final Snapshot error) {
     final String term = text.trim().toLowerCase(java.util.Locale.ROOT);
     if (!execute(new Runnable() {
       public void run() {
         File dir = privateDir;
         if (dir == null) {
-          deliver(callback, "本机日志尚未就绪");
+          deliver(error, "本机日志尚未就绪");
           return;
         }
         ArrayDeque<String> hits = new ArrayDeque<String>();
@@ -791,6 +817,15 @@ final class Diagnostics {
         }
         if (mode != 2) count += scan(new File(dir, "fatal.log"), hits, ROTATE_BYTES + 4096, term);
         StringBuilder out = new StringBuilder();
+        if (share) {
+          for (String line : hits) {
+            String record = DiagnosticRecord.forExport(line);
+            if (record != null) out.append(record).append('\n');
+          }
+          if (out.length() == 0) deliver(error, "没有可复制的记录");
+          else deliver(callback, out.toString());
+          return;
+        }
         out.append("匹配 ").append(count).append(" 条");
         if (count > hits.size()) out.append(" · 显示最近 ").append(hits.size()).append(" 条");
         out.append("\n\n");
@@ -799,7 +834,7 @@ final class Diagnostics {
         for (String line : hits) renderLine(out, format, line);
         deliver(callback, out.toString());
       }
-    })) deliver(callback, "日志后台正忙，请稍后重试");
+    })) deliver(error, "日志后台正忙，请稍后重试");
   }
 
   static void criticalSnapshot(final Snapshot callback) {
@@ -842,21 +877,19 @@ final class Diagnostics {
             try {
               stream = target.open();
               if (stream == null) throw new java.io.IOException("export_open");
-              zip = new java.util.zip.ZipOutputStream(stream);
+              zip = new java.util.zip.ZipOutputStream(new java.io.BufferedOutputStream(stream));
               File dir = privateDir;
               if (dir == null) throw new java.io.IOException("export_dir");
-              byte[] buf = new byte[8192];
               for (int i = CRITICAL_FILES - 1; i >= 0; i--)
-                zipFile(zip, criticalFile(dir, i), buf, CRITICAL_BYTES + 8192);
-              zipFile(zip, new File(dir, "events.old"), buf, ROTATE_BYTES + 8192);
-              zipFile(zip, new File(dir, "events.log"), buf, ROTATE_BYTES + 8192);
-              zipFile(zip, new File(dir, "fatal.log"), buf, 8192);
-              zipFile(zip, new File(dir, "health.old"), buf, HEALTH_BYTES + 8192);
-              zipFile(zip, new File(dir, "health.log"), buf, HEALTH_BYTES + 8192);
-              zip.putNextEntry(new java.util.zip.ZipEntry("manifest.txt"));
+                zipFile(zip, criticalFile(dir, i), CRITICAL_BYTES + 8192);
+              zipFile(zip, new File(dir, "events.old"), ROTATE_BYTES + 8192);
+              zipFile(zip, new File(dir, "events.log"), ROTATE_BYTES + 8192);
+              zipFile(zip, new File(dir, "fatal.log"), 8192);
+              zipFile(zip, new File(dir, "health.old"), HEALTH_BYTES + 8192);
+              zipFile(zip, new File(dir, "health.log"), HEALTH_BYTES + 8192);
+              zip.putNextEntry(sharedEntry("manifest.txt"));
               zip.write(
-                  ("exported_utc_ms="
-                          + System.currentTimeMillis()
+                  ("time_resolution=minute"
                           + "\nnormal_pending_lost="
                           + LOST.get()
                           + "\ncritical_pending_lost="
@@ -893,20 +926,28 @@ final class Diagnostics {
         })) deliver(callback, "诊断后台正忙，请稍后重试。");
   }
 
-  private static void zipFile(java.util.zip.ZipOutputStream zip, File path, byte[] buf, long max)
+  private static java.util.zip.ZipEntry sharedEntry(String name) {
+    java.util.zip.ZipEntry entry = new java.util.zip.ZipEntry(name);
+    entry.setTime(0L);
+    return entry;
+  }
+
+  private static void zipFile(java.util.zip.ZipOutputStream zip, File path, long max)
       throws java.io.IOException {
     if (!path.isFile() || path.length() > max) return;
-    zip.putNextEntry(new java.util.zip.ZipEntry(path.getName()));
-    FileInputStream in = new FileInputStream(path);
-    try {
-      int n;
-      long left = max;
-      while (left > 0 && (n = in.read(buf, 0, (int) Math.min(left, buf.length))) > 0) {
-        zip.write(buf, 0, n);
-        left -= n;
+    zip.putNextEntry(sharedEntry(path.getName()));
+    try (BufferedReader reader = new BufferedReader(
+        new InputStreamReader(new FileInputStream(path), StandardCharsets.UTF_8))) {
+      java.io.BufferedWriter writer = new java.io.BufferedWriter(
+          new java.io.OutputStreamWriter(zip, StandardCharsets.UTF_8));
+      String line;
+      while ((line = reader.readLine()) != null) {
+        String record = DiagnosticRecord.forExport(line);
+        if (record == null) continue;
+        writer.write(record);
+        writer.write('\n');
       }
-    } finally {
-      in.close();
+      writer.flush();
     }
     zip.closeEntry();
   }
@@ -916,7 +957,7 @@ final class Diagnostics {
   }
 
   private static void deliver(final Snapshot callback, final String value) {
-    MAIN.post(
+    UiThread.MAIN.post(
         new Runnable() {
           @Override
           public void run() {
@@ -954,6 +995,8 @@ final class Diagnostics {
               new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
       String line;
       while ((line = reader.readLine()) != null) {
+        line = DiagnosticRecord.filter(line);
+        if (line == null) continue;
         if (term != null && !line.toLowerCase(java.util.Locale.ROOT).contains(term)) continue;
         matched++;
         if (lines.size() >= PREVIEW_LINES) lines.removeFirst();

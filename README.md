@@ -1,6 +1,21 @@
 # 梦灵 MengLing
 
-梦灵是一个处于实验阶段的自托管网络协议项目，包含 Android 客户端和 Rust 服务端。源码公开，仅限许可证允许的非商业用途。
+梦灵是一套实验性的自托管网络工具，包含 Android VPN 客户端和 Rust 服务端。你可以在自己的服务器上管理节点，逐台批准设备接入，查看连接状态和流量使用情况。项目源码公开，使用范围见[非商业许可](LICENSE)。
+
+## 主要功能
+
+- **设备授权**　客户端使用 P-384 和 ML-DSA 双签名认证。服务端可为每台设备设置期限和配额，单独撤销授权。管理菜单 10 默认追加时长，也可选择从现在重设。
+- **网络传输**　HTTP/2 承载控制请求和中转流量。启用 HTTP/3 后，兼容设备可通过 QUIC 数据报中转 UDP。客户端支持按规则分流，可分别配置本地和服务端 DNS。
+- **可视化监控**　客户端展示连接、流量、队列和丢包等指标。排查故障时可按类别筛选日志，复制脱敏记录或导出 ZIP。分享前请阅读[隐私说明](PRIVACY.md)。
+- **静态网站**　节点可选用本机静态站点，为公开路径提供页面和音视频。支持单段范围请求，配置限制与验证方法见[网站测试说明](tests/README.md)。
+
+## 连接安全
+
+节点可通过管理菜单 34 配置 ECH，重启生效后从菜单 20 导出新链接。要求 ECH 的节点在配置缺失或握手失败时会阻止连接。ECH 用于隐藏握手中的实际域名，目标 IP 仍然可见。请通过可信渠道传递完整节点链接。
+
+### 密钥交换策略
+
+服务端省略 `require_hybrid_kem` 时默认关闭强制模式。此时允许协商经典曲线，连接成功不能证明使用了混合密钥交换。H3 在无法设置混合组时还可退回仅经典曲线的配置。需要强制混合交换时，在节点配置中设置 `require_hybrid_kem = true`，并确认客户端兼容 X25519MLKEM768。该选项不改变设备认证的双签名要求。
 
 ## 协议与参与开发
 
@@ -9,14 +24,9 @@
 - 在 [Discussions](https://github.com/Xiaomeng-xox/mengling/discussions) 讨论协议设计、分享使用经验或提问。
 - 欢迎在 [Issues](https://github.com/Xiaomeng-xox/mengling/issues) 报告问题或提出建议，通过 [Pull Requests](https://github.com/Xiaomeng-xox/mengling/pulls) 提交代码与文档。请先阅读[贡献指南](CONTRIBUTING.md)。安全问题请[私下报告](SECURITY.md)。
 
-## 目录
-
-- `server/`：Rust 服务端与 Linux 部署脚本
-- `android/`：Android 客户端
-
 ## 构建
 
-服务端：
+在项目根目录编译 Rust 服务端。
 
 ```bash
 cd server
@@ -25,7 +35,7 @@ cargo build --release --locked
 
 Linux 安装脚本为 `server/deploy/install.sh`，请在 `server/` 目录中使用。
 
-Android：用 Android Studio 打开 `android/`。构建配置见 `android/app/build.gradle`。
+用 Android Studio 打开 `android/`。构建依赖和测试命令见[构建说明](BUILDING.md)。
 
 ### Geo 数据
 
@@ -46,8 +56,6 @@ Copyright © 2026 xiaoyou.
 ## 使用声明 / Acceptable use
 
 仅限合法用途，使用者须遵守适用法律及第三方许可。本声明不免除依法应承担的责任。 Use only for lawful purposes and comply with applicable laws and third-party licenses. This statement does not waive legal liability.
-
-构建说明见 [BUILDING.md](BUILDING.md)。
 
 ## 视觉素材 / Visual assets
 

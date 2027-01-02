@@ -118,3 +118,37 @@ pub fn message(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    use p384::{
+        ecdsa::{SigningKey, signature::Signer},
+        pkcs8::EncodePublicKey,
+    };
+
+    #[test]
+    fn requires_both_signatures() {
+        let ec = SigningKey::from_slice(&[7; 48]).unwrap();
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let keys = Keys {
+            ec: ec
+                .verifying_key()
+                .to_public_key_der()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            pq: pq.public_key().as_ref().to_vec(),
+        };
+        let message = b"device proof";
+        let signature: Signature = ec.sign(message);
+        let der = signature.normalize_s().unwrap_or(signature).to_der();
+        let mut second = [0; 3309];
+        pq.sign(message, &mut second).unwrap();
+        keys.verify(message, der.as_bytes(), &second).unwrap();
+        assert!(keys.verify(message, &[], &second).is_err());
+        assert!(keys.verify(message, der.as_bytes(), &[]).is_err());
+        assert!(keys.verify(b"other", der.as_bytes(), &second).is_err());
+    }
+}

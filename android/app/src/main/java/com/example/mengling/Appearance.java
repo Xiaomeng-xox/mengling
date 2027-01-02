@@ -393,8 +393,7 @@ final class Appearance {
         return;
       }
       boolean toolbar =
-          view.getId() == R.id.menu
-              || view.getId() == R.id.theme
+          view.getId() == R.id.theme
               || view.getId() == R.id.appearance_back
               || view.getId() == R.id.search
               || view.getId() == R.id.add
@@ -407,17 +406,15 @@ final class Appearance {
         android.graphics.drawable.Drawable icon =
             activity
                 .getDrawable(
-                    view.getId() == R.id.menu
-                        ? R.drawable.toolbar_menu
-                        : view.getId() == R.id.theme
-                            ? R.drawable.nav_icon_8
-                            : view.getId() == R.id.search
-                                ? R.drawable.md_search
-                                : view.getId() == R.id.add
-                                    ? R.drawable.md_add
-                                    : view.getId() == R.id.sort
-                                        ? R.drawable.md_sort
-                                        : R.drawable.toolbar_back)
+                    view.getId() == R.id.theme
+                        ? R.drawable.nav_icon_8
+                        : view.getId() == R.id.search
+                            ? R.drawable.md_search
+                            : view.getId() == R.id.add
+                                ? R.drawable.md_add
+                                : view.getId() == R.id.sort
+                                    ? R.drawable.md_sort
+                                    : R.drawable.toolbar_back)
                 .mutate();
         icon.setTint(fg);
         icon.setBounds(0, 0, dp(24), dp(24));
@@ -539,29 +536,31 @@ final class Appearance {
             new View.OnClickListener() {
               @Override
               public void onClick(View v) {
-                versions[index]++;
-                images[index] = null;
-                if (index == 0) {
-                  wallpaperSeedReady = false;
-                  blurred = null;
-                }
-                worker.execute(
-                    new Runnable() {
-                      @Override
-                      public void run() {
-                        boolean ok = !file(index).exists() || file(index).delete();
-                        if (!ok)
-                          activity.runOnUiThread(
-                              new Runnable() {
-                                @Override
-                                public void run() {
-                                  message("删除背景失败，请重试");
-                                }
-                              });
-                      }
-                    });
-                refresh();
-                message("已恢复默认显示");
+                final int version = ++versions[index];
+                worker.execute(() -> {
+                  boolean removed;
+                  try {
+                    File saved = file(index);
+                    removed = !saved.exists() || saved.delete();
+                  } catch (SecurityException denied) {
+                    removed = false;
+                  }
+                  final boolean ok = removed;
+                  activity.runOnUiThread(() -> {
+                    if (destroyed || versions[index] != version) return;
+                    if (!ok) {
+                      message("删除图片失败，请重试");
+                      return;
+                    }
+                    images[index] = null;
+                    if (index == 0) {
+                      wallpaperSeedReady = false;
+                      blurred = null;
+                    }
+                    refresh();
+                    message("已恢复默认显示");
+                  });
+                });
               }
             });
   }

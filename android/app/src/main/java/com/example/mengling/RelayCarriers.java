@@ -4,10 +4,13 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Future;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.net.SocketFactory;
 import okhttp3.Dns;
@@ -22,10 +25,11 @@ final class RelayCarriers implements Closeable {
   private final SocketFactory sockets;
   private final Dns pinned;
   private final boolean requireHybrid;
+  private final byte[] ech;
   private final ScheduledThreadPoolExecutor repairs = new ScheduledThreadPoolExecutor(4);
   private volatile boolean closed, denied;
   private boolean started;
-  private long pressureUntil;
+  private long pressureUntil, unknownUntil;
   private boolean reviewPending, localBusy;
 
   private static final long IDLE = TimeUnit.SECONDS.toNanos(60);
@@ -113,7 +117,7 @@ final class RelayCarriers implements Closeable {
     final int threshold;
     final Slot[] slots;
     int waiting, cursor;
-    long nextGrow, demandSince;
+    long nextGrow, demandSince, limitedUntil;
 
     Group(String n, int lo, int hi, int t) {
       name = n;
@@ -141,6 +145,12 @@ final class RelayCarriers implements Closeable {
       boolean enabled,
       boolean requireHybrid)
       throws Exception {
+    this(sockets, pinned, o, i, key, enabled, requireHybrid, null);
+  }
+
+  RelayCarriers(SocketFactory sockets, Dns pinned, String o, String i, DeviceIdentity key,
+      boolean enabled, boolean requireHybrid, byte[] ech) throws Exception {
+    this.ech = ech;
     this.sockets = sockets;
     this.pinned = pinned;
     this.requireHybrid = requireHybrid;
@@ -149,7 +159,7 @@ final class RelayCarriers implements Closeable {
     identity = key;
     udp = new Group("udp", enabled ? 2 : 0, 4, 4);
     groups = new Group[] {dns, data, udp};
-    control = new AuthClient(sockets, pinned, requireHybrid);
+    control = new AuthClient(sockets, pinned, requireHybrid, ech);
     repairs.setRemoveOnCancelPolicy(true);
   }
 
@@ -158,26 +168,76 @@ final class RelayCarriers implements Closeable {
     startAfterControl();
   }
 
+  interface StartupCheck {
+    void check() throws IOException;
+  }
+
+  // Only submit when a slot is free. shutdownNow can remove queued work without
+  // completing its Future, so poll the lifecycle even when neither task returns.
+  static void startLanes(Executor executor, ArrayList<Runnable> jobs, StartupCheck check)
+      throws Exception {
+    ExecutorCompletionService<Void> completed = new ExecutorCompletionService<>(executor);
+    ArrayList<Future<Void>> pending = new ArrayList<>(2);
+    int next = 0;
+    try {
+      while (next < jobs.size() || !pending.isEmpty()) {
+        check.check();
+        while (pending.size() < 2 && next < jobs.size()) {
+          check.check();
+          pending.add(completed.submit(jobs.get(next++), null));
+        }
+        Future<Void> done = completed.poll(50, TimeUnit.MILLISECONDS);
+        if (done != null) {
+          pending.remove(done);
+          done.get();
+        }
+      }
+      check.check();
+    } finally {
+      for (Future<Void> job : pending) job.cancel(true);
+    }
+  }
+
   void startAfterControl() throws Exception {
+    startAfterControl(() -> {});
+  }
+
+  void startAfterControl(StartupCheck network) throws Exception {
+    ArrayList<Runnable> jobs = new ArrayList<>();
     synchronized (this) {
       if (closed || started || !control.carrierReady())
         throw new IOException("control_carrier_unavailable");
       started = true;
-    }
-    // 新连接独立认证。
-    for (Group g : groups)
-      for (int i = 0; i < g.min; i++) {
-        Slot slot = new Slot();
-        slot.working = true;
-        synchronized (this) {
-          if (closed) throw new IOException("closed");
+      for (Group g : groups)
+        for (int i = 0; i < g.min; i++) {
+          Slot slot = new Slot();
+          slot.working = true;
           g.slots[i] = slot;
+          jobs.add(() -> authenticate(g, slot));
         }
-        authenticate(g, slot);
+    }
+    final long began = System.nanoTime();
+    final boolean[] usableLogged = {false};
+    try {
+      startLanes(repairs, jobs, () -> {
+        network.check();
         if (denied) throw new AuthClient.AuthDenied();
-      }
+        if (closed || !control.carrierReady()) throw new IOException("control_carrier_unavailable");
+        if (!usableLogged[0] && usable()) {
+          usableLogged[0] = true;
+          Diagnostics.event("relay", "startup_usable", "ok",
+              TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began));
+        }
+      });
+    } catch (Exception failure) {
+      close();
+      throw failure;
+    }
     synchronized (this) {
       if (closed) throw new IOException("closed");
+      Diagnostics.event("relay", "startup_minimum",
+          ready(dns) >= dns.min && ready(data) >= data.min && ready(udp) >= udp.min
+              ? "ok" : "partial", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began));
       repairs.scheduleWithFixedDelay(
           new Runnable() {
             public void run() {
@@ -191,15 +251,17 @@ final class RelayCarriers implements Closeable {
   }
 
   private void authenticate(Group g, Slot slot) {
+    boolean initial = false;
     AuthClient a = null;
     long began = System.nanoTime();
     try {
       synchronized (this) {
         if (closed || denied) return;
         a = slot.client;
+        initial = a == null;
       }
       if (a == null) {
-        a = new AuthClient(sockets, pinned, requireHybrid);
+        a = new AuthClient(sockets, pinned, requireHybrid, ech);
         boolean discard;
         synchronized (this) {
           discard = closed || denied;
@@ -240,7 +302,8 @@ final class RelayCarriers implements Closeable {
     } finally {
       synchronized (this) {
         slot.working = false;
-        if (slot.active == 0 && slot.failures == 0) slot.idleAt = System.nanoTime();
+        // Renewing credentials does not constitute user traffic.
+        if (initial && slot.active == 0 && slot.failures == 0) slot.idleAt = System.nanoTime();
         notifyAll();
       }
     }
@@ -285,17 +348,30 @@ final class RelayCarriers implements Closeable {
   }
 
   synchronized boolean usable() {
-    return !closed && !denied && control.carrierReady() && ready(dns) > 0 && ready(data) > 0;
+    return sessionReady() && dnsReady();
+  }
+
+  synchronized boolean sessionReady() {
+    return !closed && !denied && control.carrierReady() && ready(data) > 0;
+  }
+
+  synchronized boolean dnsReady() {
+    return !closed && !denied && ready(dns) > 0;
+  }
+
+  private boolean draining(Group group) {
+    for (Slot s : group.slots)
+      if (s != null && s.active > 0 && s.client != null && s.client.carrierDraining())
+        return true;
+    return false;
+  }
+
+  synchronized boolean drainingData() {
+    return !closed && !denied && control.carrierReady() && ready(data) == 0 && draining(data);
   }
 
   synchronized boolean hasDrainingBusiness() {
-    if (closed || denied) return false;
-    for (Group g : groups)
-      if (g != dns)
-        for (Slot s : g.slots)
-          if (s != null && s.active > 0 && s.client != null && s.client.carrierDraining())
-            return true;
-    return false;
+    return !closed && !denied && (draining(data) || draining(udp));
   }
 
   // H3 恢复后，已有的 UDP 通道按空闲时间回收。
@@ -312,6 +388,30 @@ final class RelayCarriers implements Closeable {
   void maintainControl() throws Exception {
     if (denied) throw new AuthClient.AuthDenied();
     if (control.renewalDue()) control.authenticate(origin, id, identity);
+  }
+
+  void admission(okhttp3.Response response, String expected) {
+    if (response.code() != 429 && response.code() != 503) return;
+    java.util.List<String> values = response.headers("x-ml-pressure");
+    String scope = values.size() == 1 && expected.equals(values.get(0)) ? expected : "";
+    synchronized (this) {
+      long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      for (Group g : groups) {
+        if (g.name.equals(scope)) {
+          g.limitedUntil = until;
+          g.demandSince = 0;
+          return;
+        }
+      }
+      data.demandSince = 0;
+      unknownUntil = until;
+    }
+  }
+
+  private long growthWait(Group group, long now) {
+    long global = pressureUntil == 0 ? 0 : pressureUntil - now;
+    if (unknownUntil != 0) global = Math.max(global, unknownUntil - now);
+    return group.limitedUntil == 0 ? global : Math.max(global, group.limitedUntil - now);
   }
 
   synchronized void serverPressure(boolean busy) {
@@ -355,7 +455,7 @@ final class RelayCarriers implements Closeable {
     if (closed
         || denied
         || !started
-        || (pressureUntil != 0 && now - pressureUntil < 0)
+        || growthWait(g, now) > 0
         || (g.nextGrow != 0 && now - g.nextGrow < 0)) return;
     int allocated = 0, active = 0, available = 0;
     boolean opening = false, bulk = false;
@@ -450,6 +550,17 @@ final class RelayCarriers implements Closeable {
   }
 
   // 检查连接续期和空闲状态，退出池锁后关闭待回收连接。
+  private static boolean spare(Group group, Slot slot) {
+    for (int i = 0; i < group.min; i++) if (group.slots[i] == slot) return false;
+    return true;
+  }
+
+  static boolean surplus(int active, int waiting, int readyOthers, int minimum,
+                          int totalActive, int threshold) {
+    return active == 0 && waiting == 0 && readyOthers >= minimum
+        && totalActive <= readyOthers * threshold;
+  }
+
   private void maintain() {
     ArrayList<Slot> retire = new ArrayList<Slot>();
     boolean compare = false;
@@ -478,7 +589,7 @@ final class RelayCarriers implements Closeable {
               || g.waiting != 0
               || now - s.idleAt < IDLE) continue;
           int remaining = readyExcept(g, s);
-          if (remaining < g.min || active > remaining * g.threshold) continue;
+          if (!surplus(s.active, g.waiting, remaining, g.min, active, g.threshold)) continue;
           s.retiring = true;
           retire.add(s);
           Diagnostics.event("h2", "lane_retire", g.name + "_" + remaining, -1);
@@ -503,8 +614,13 @@ final class RelayCarriers implements Closeable {
           if (s.active == 0
               && g.waiting == 0
               && ((g == udp && g.min == 0) || (localBusy && readyExcept(g, s) >= g.min))) continue;
-          if ((s.retryAt == 0 || now - s.retryAt >= 0)
-              && (s.client == null || s.client.renewalDue())) schedule(g, s);
+          if (s.retryAt != 0 && now - s.retryAt < 0) continue;
+          if (s.client != null && !s.client.renewalDue()) continue;
+          // Don't refresh an idle spare just before retiring it. A waiter or
+          // insufficient remaining capacity overrides this decision.
+          if (spare(g, s) && surplus(s.active, g.waiting, readyExcept(g, s),
+              g.min, active, g.threshold)) continue;
+          schedule(g, s);
         }
         restoreMinimum(g);
         grow(g, now);
@@ -518,58 +634,66 @@ final class RelayCarriers implements Closeable {
       }
     }
     // 关闭连接可能阻塞，放在池锁之外。
-    for (Slot s : retire) {
-      try {
-        if (s.client != null) s.client.close();
-      } catch (RuntimeException e) {
-        Diagnostics.failure("h2", "lane_stop", e, -1);
-      } finally {
-        synchronized (this) {
-          for (Group g : groups)
-            for (int i = 0; i < g.slots.length; i++)
-              if (g.slots[i] == s) {
-                g.slots[i] = null;
-                restoreMinimum(g);
-                if (g.waiting > 0) grow(g, System.nanoTime());
-              }
-          notifyAll();
-        }
+    for (Slot s : retire) retire(s);
+  }
+
+  private void retire(Slot s) {
+    try {
+      if (s.client != null) s.client.close();
+    } catch (RuntimeException e) {
+      Diagnostics.failure("h2", "lane_stop", e, -1);
+    } finally {
+      synchronized (this) {
+        for (Group g : groups)
+          for (int i = 0; i < g.slots.length; i++)
+            if (g.slots[i] == s) {
+              g.slots[i] = null;
+              restoreMinimum(g);
+              if (g.waiting > 0) grow(g, System.nanoTime());
+            }
+        notifyAll();
       }
     }
   }
 
-  Lease acquireData() throws IOException {
-    return acquireData(null);
+  private void retireDrained(final Slot s) {
+    s.retiring = true;
+    try {
+      repairs.execute(new Runnable() {
+        public void run() {
+          retire(s);
+        }
+      });
+    } catch (java.util.concurrent.RejectedExecutionException stopped) {
+      s.retiring = false;
+    }
   }
 
-  Lease acquireData(AuthClient avoid) throws IOException {
-    return acquire(data, avoid);
+  Lease acquireData(AuthClient avoid, long deadline) throws IOException {
+    return acquire(data, avoid, false, deadline);
   }
 
   Lease acquireDns() throws IOException {
-    return acquire(dns, null);
+    return acquire(dns, null, false, 0);
   }
 
   Lease acquireUdp(boolean switching) throws IOException {
-    return acquire(udp, null, switching);
+    return acquire(udp, null, switching, 0);
   }
 
-  private Lease acquire(Group g, AuthClient avoid) throws IOException {
-    return acquire(g, avoid, false);
-  }
-
-  private synchronized Lease acquire(Group g, AuthClient avoid, boolean switching)
+  private synchronized Lease acquire(Group g, AuthClient avoid, boolean switching, long limit)
       throws IOException {
     long startedAt = System.nanoTime();
-    // UDP 回退时可能需要先完成认证。
-    long deadline =
-        startedAt + TimeUnit.MILLISECONDS.toNanos(switching && ready(g) == 0 ? 2000 : 1200);
+    long budget = TimeUnit.MILLISECONDS.toNanos(switching && ready(g) == 0 ? 2000 : 1200);
+    if (g == data) budget = Math.min(budget, limit - startedAt);
+    long deadline = startedAt + budget;
     g.waiting++;
     boolean acquired = false;
     try {
       for (; ; ) {
         if (closed || denied) throw new IOException("relay_carrier_unavailable");
         long scanAt = System.nanoTime();
+        if (g == data && limit - scanAt <= 0) throw new SocketTimeoutException("tcp_open_timeout");
         grow(g, scanAt);
         long fastest = 0, bestCost = Long.MAX_VALUE;
         if (g == data) {
@@ -606,11 +730,15 @@ final class RelayCarriers implements Closeable {
           return new Lease(this, best, best.client);
         }
         long left = deadline - System.nanoTime();
-        if (left <= 0) throw new IOException("relay_carrier_changed");
+        if (left <= 0) {
+          if (g == data && deadline == limit) throw new SocketTimeoutException("tcp_open_timeout");
+          if (draining(g)) throw new IOException("relay_carrier_draining");
+          throw new IOException("relay_carrier_changed");
+        }
         long now = System.nanoTime();
         if (g.nextGrow != 0 && g.nextGrow - now > 0) left = Math.min(left, g.nextGrow - now);
-        if (pressureUntil != 0 && pressureUntil - now > 0)
-          left = Math.min(left, pressureUntil - now);
+        long wait = growthWait(g, now);
+        if (wait > 0) left = Math.min(left, wait);
         try {
           TimeUnit.NANOSECONDS.timedWait(this, left);
         } catch (InterruptedException e) {
@@ -695,12 +823,27 @@ final class RelayCarriers implements Closeable {
   }
 
   // 归还流占用的连接，最后一条流退出后开始计算空闲时间。
-  private synchronized void release(Slot s) {
+  private synchronized void release(Slot s, int tail) {
+    // Only a still-active carrier has a subsequent traffic sample.
+    if (s.active > 1 && tail > 0) s.payload.addAndGet(tail);
     if (s.active > 0 && --s.active == 0) {
       s.idleAt = s.trafficAt = System.nanoTime();
       s.busyWindows = 0;
       if (s.payload.get() != 0) s.payload.set(0);
       if (s.previous != null) s.observe(null, null, s.idleAt);
+    }
+    // 最后一条流归还后异步回收，旧连接关闭前仍占用原槽位。
+    if (started && !closed && !denied && s.active == 0 && !s.working && !s.retiring
+        && s.client != null && !s.client.carrierReady()) {
+      if (s.client.carrierDraining()) {
+        retireDrained(s);
+      } else if (s.retryAt == 0) {
+        for (Slot resolver : dns.slots)
+          if (resolver == s) {
+            schedule(dns, s);
+            break;
+          }
+      }
     }
     resetDemandIfQuiet();
     notifyAll();
@@ -710,7 +853,7 @@ final class RelayCarriers implements Closeable {
     final AuthClient client;
     private final RelayCarriers owner;
     private final Slot slot;
-    private final AtomicBoolean released = new AtomicBoolean();
+    private boolean released;
 
     Lease(RelayCarriers o, Slot s, AuthClient c) {
       owner = o;
@@ -721,7 +864,8 @@ final class RelayCarriers implements Closeable {
     // 上下行分别累计，批量更新通道计数。
     private int up, down;
 
-    void payload(boolean upload, int n) {
+    synchronized void payload(boolean upload, int n) {
+      if (released || n <= 0) return;
       int bytes = (upload ? up : down) + n;
       if (bytes >= PAYLOAD_BATCH) {
         slot.payload.addAndGet(bytes);
@@ -732,7 +876,14 @@ final class RelayCarriers implements Closeable {
     }
 
     public void close() {
-      if (released.compareAndSet(false, true)) owner.release(slot);
+      int tail;
+      synchronized (this) {
+        if (released) return;
+        released = true;
+        tail = up + down;
+        up = down = 0;
+      }
+      owner.release(slot, tail);
     }
   }
 

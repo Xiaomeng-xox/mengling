@@ -64,7 +64,8 @@ public final class MainActivity extends Activity {
     final String raw, host, name, query, searchKey;
     final String id;
     final int port;
-    final boolean echRequired;
+    final NodeFields.EchPolicy echPolicy;
+    final boolean echBlocked;
 
     Node(String s) throws Exception {
       this(s, java.util.UUID.randomUUID().toString());
@@ -85,18 +86,14 @@ public final class MainActivity extends Activity {
       raw = s;
       host = u.getHost();
       port = u.getPort();
-      boolean strict = false;
+      NodeFields.EchPolicy policy;
       try {
-        NodeFields fields = new NodeFields(s);
-        String ech = fields.values.get("ech");
-        strict = ech != null
-            && !ech.isEmpty()
-            && !"off".equalsIgnoreCase(ech)
-            && !"false".equalsIgnoreCase(ech);
+        policy = new NodeFields(s).echPolicy();
       } catch (Exception malformed) {
-        strict = true;
+        policy = NodeFields.EchPolicy.INVALID;
       }
-      echRequired = strict;
+      echPolicy = policy;
+      echBlocked = policy.blocksConnection();
       query = u.getRawQuery() == null ? "" : u.getRawQuery();
       String f = u.getFragment();
       name = f == null || f.trim().isEmpty() ? host : clean(f, 100);
@@ -387,13 +384,6 @@ public final class MainActivity extends Activity {
     };
     findViewById(R.id.theme).setOnClickListener(theme);
     findViewById(R.id.drawer_theme).setOnClickListener(theme);
-    findViewById(R.id.menu)
-        .setOnClickListener(
-            new View.OnClickListener() {
-              public void onClick(View v) {
-                slide(!opened);
-              }
-            });
     findViewById(R.id.drawer_close)
         .setOnClickListener(
             new View.OnClickListener() {
@@ -565,6 +555,7 @@ public final class MainActivity extends Activity {
   }
 
   private boolean foreground;
+  private Runnable logRefresh;
   private boolean fallbackAnnounced;
 
   private void clearMeasurements(Node n) {
@@ -592,7 +583,9 @@ public final class MainActivity extends Activity {
     long age = System.currentTimeMillis() - prefs.getLong(key + "_at", 0);
     if (age < 0 || age >= 86400000L) return "";
     String value = prefs.getString(key, "");
-    return value.isEmpty() ? "" : type + "  " + value;
+    String when = age < 60000 ? "刚刚" : age < 3600000 ? age / 60000 + " 分钟前"
+        : age / 3600000 + " 小时前";
+    return value.isEmpty() ? "" : type + "  " + value + " · " + when;
   }
 
   private String testSummary(Node n) {
@@ -608,16 +601,20 @@ public final class MainActivity extends Activity {
     String detail = MengVpnService.detail();
     MengVpnService.ActiveLink active = MengVpnService.activeLink();
     String chosen = "", name = "当前节点";
+    String displayId = active == null ? NodeTraffic.activeId() : active.node;
+    if (displayId == null) displayId = selected;
+    String echNotice = "";
     for (Node node : nodes) {
+      if (node.id.equals(displayId)) echNotice = node.echPolicy.notice;
       if (node.id.equals(selected)) chosen = node.name;
       if (active != null && active.node.equals(node.id)) name = node.name;
     }
     if (active != null) {
-      String warning = title.contains("降级") ? title : "";
+      String warning = title.contains("降级") || title.contains("恢复中") ? title : "";
       title = name + "  已连接";
       String transport = active.protocol.isEmpty() ? "暂无中转流量"
           : "正在使用 " + active.protocol + " 传输";
-      detail = "出口 IP：" + active.ip + "\n" + transport;
+      detail = "建连时出口 IP：" + active.ip + "\n" + transport;
       if (!chosen.isEmpty() && !active.node.equals(selected))
         detail = "已选中 " + chosen + " · 尚未切换\n" + detail;
       if (!active.warning.isEmpty()) detail += " · " + active.warning;
@@ -634,6 +631,7 @@ public final class MainActivity extends Activity {
         detail = "等待通道就绪";
       }
     }
+    if (!echNotice.isEmpty()) detail += (detail.isEmpty() ? "" : "\n") + echNotice;
     if (!title.contentEquals(current.getText())) current.setText(title);
     if (!detail.contentEquals(hint.getText())) hint.setText(detail);
   }
@@ -699,6 +697,16 @@ public final class MainActivity extends Activity {
         .show();
   }
 
+  String panelMeasurement(String id) {
+    for (Node n : nodes)
+      if (n.id.equals(id)) {
+        String result = testSummary(n);
+        if (!result.isEmpty()) return "上次测试\n" + result;
+        break;
+      }
+    return "长按启动键测试延迟";
+  }
+
   private void openPanel() {
     if (panel != null || inAppearance || drag.active())
       return;
@@ -707,10 +715,8 @@ public final class MainActivity extends Activity {
     for (Node n : nodes)
       if (n.id.equals(observed == null ? selected : observed))
         chosen = n;
-    String ping = chosen == null ? "" : testSummary(chosen);
-    ping = ping.isEmpty() ? "长按启动键测试延迟" : "上次测试\n" + ping;
     panel = new FlowPanel(
-        this, appearance, chosen == null ? "未选择节点" : chosen.name, ping, motionEnabled);
+        this, appearance, chosen == null ? "未选择节点" : chosen.name, chosen == null ? null : chosen.id, motionEnabled);
     panel.setPadding(
         dp(12), root.getPaddingTop() + dp(8), dp(12), root.getPaddingBottom() + dp(12));
     ((FrameLayout) findViewById(R.id.shell)).addView(panel, new FrameLayout.LayoutParams(-1, -1));
@@ -798,7 +804,7 @@ public final class MainActivity extends Activity {
         new Runnable() {
           public void run() {
             String result;
-            boolean passed = false;
+            String identity = null;
             byte[] proof = new byte[64], ec = null, pq = null;
             try {
               if (!MLDSAIdentity.setSoftwareFallbackEnabled(getApplicationContext(), true))
@@ -812,9 +818,8 @@ public final class MainActivity extends Activity {
               if (ec.length < 8 || ec.length > 104 || pq.length != 3309)
                 throw new IllegalStateException();
               result = "两项本地签名和验签通过。未进行服务端认证或远程证明。\n"
-                  + id.getStorageLevel()
-                  + "\n设备 ID："
-                  + id.getDeviceId()
+                  + id.getStorageLevel();
+              identity = "设备 ID：" + id.getDeviceId()
                   + "\nP-384 公钥 SHA-256："
                   + DeviceIdentity.toHex(
                       java.security.MessageDigest.getInstance("SHA-256")
@@ -823,7 +828,6 @@ public final class MainActivity extends Activity {
                   + DeviceIdentity.toHex(
                       java.security.MessageDigest.getInstance("SHA-256")
                           .digest(id.getMLDSAPublicKey()));
-              passed = true;
             } catch (Exception failure) {
               result = "自检未通过 · "
                   + failure.getClass().getSimpleName()
@@ -839,17 +843,26 @@ public final class MainActivity extends Activity {
               checking.set(false);
             }
             final String text = result;
-            final boolean ok = passed;
-            prefs.edit().putBoolean("local_check_181", ok).apply();
+            final String detailsText = identity;
+            prefs.edit().putBoolean("local_check_181", detailsText != null).apply();
             runOnUiThread(
                 new Runnable() {
                   public void run() {
-                    if (foreground && !isFinishing() && !isDestroyed())
-                      dialogBuilder()
-                          .setTitle("本机双签自检")
-                          .setMessage(text)
-                          .setPositiveButton("关闭", null)
-                          .show();
+                    if (!foreground || isFinishing() || isDestroyed()) return;
+                    MengDialog.Builder builder = dialogBuilder()
+                        .setTitle("本机双签自检")
+                        .setMessage(text)
+                        .setPositiveButton("关闭", null);
+                    if (detailsText != null) {
+                      builder.setNeutralButton("查看设备与指纹", (unused, which) -> {
+                        MengDialog details = dialogBuilder().setTitle("本机身份信息")
+                            .setMessage(detailsText).setPositiveButton("关闭", null).create();
+                        if (details.getWindow() != null)
+                          details.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                        details.show();
+                      });
+                    }
+                    builder.show();
                   }
                 });
           }
@@ -1000,45 +1013,76 @@ public final class MainActivity extends Activity {
     body.addView(report, params(-1, -2, 12));
     final MengDialog dialog = dialogBuilder()
         .setTitle("诊断日志")
-        .setMessage("记录连接阶段、错误码和性能计数，不记录访问内容或密钥。导出完整 ZIP 供开发者排查。")
+        .setMessage("前台每秒检查新记录，选中文字时暂停自动更新。健康监控需单独开启，约 5 秒采样一次。")
         .setView(body)
         .setPositiveButton("关闭", null)
         .setNeutralButton("操作", null)
         .show();
-    final int[] generation = {0};
-    final Runnable reload = new Runnable() {
+    final class LogRefresh implements Runnable {
+      int generation;
+      long seen = -1;
+      boolean reading;
+
+      void request(long delay) {
+        generation++;
+        seen = -1;
+        vpnUiHandler.removeCallbacks(this);
+        if (delay > 0) vpnUiHandler.postDelayed(this, delay);
+        else run();
+      }
+
       public void run() {
-        keyword.removeCallbacks(this);
-        if (!dialog.isShowing() || disposed) return;
-        final int ticket = ++generation[0];
-        report.setText("正在读取…");
+        vpnUiHandler.removeCallbacks(this);
+        if (disposed || !foreground || !dialog.isShowing() || isFinishing() || isDestroyed()) return;
+        int mode = filter.getSelectedItemPosition();
+        if (reading) return;
+        if (mode < 0 || (seen >= 0 && (report.hasSelection()
+            || seen == Diagnostics.revision(mode)))) {
+          vpnUiHandler.postDelayed(this, 1000);
+          return;
+        }
+        final long revision = Diagnostics.revision(mode);
+        final int ticket = generation;
+        final boolean manual = seen < 0;
+        reading = true;
         Diagnostics.Snapshot callback = new Diagnostics.Snapshot() {
           public void ready(String content) {
-            if (dialog.isShowing()
-                && !isFinishing()
-                && !isDestroyed()
-                && ticket == generation[0])
-              report.setText(content);
+            reading = false;
+            if (disposed || !foreground || !dialog.isShowing() || isFinishing() || isDestroyed()) return;
+            if (ticket != generation) {
+              vpnUiHandler.removeCallbacks(LogRefresh.this);
+              vpnUiHandler.postDelayed(LogRefresh.this, 300);
+              return;
+            }
+            if (manual || !report.hasSelection()) {
+              if (!content.contentEquals(report.getText())) report.setText(content);
+              if (!content.startsWith("诊断后台正忙")) seen = revision;
+            }
+            vpnUiHandler.postDelayed(LogRefresh.this, 1000);
           }
         };
         String term = keyword.getText().toString().trim();
-        if (!term.isEmpty())
-          Diagnostics.search(filter.getSelectedItemPosition(), term, callback);
-        else if (filter.getSelectedItemPosition() == 0)
-          Diagnostics.criticalSnapshot(callback);
-        else if (filter.getSelectedItemPosition() == 2)
-          Diagnostics.healthSnapshot(callback);
-        else
-          Diagnostics.snapshot(false, callback);
+        if (!term.isEmpty()) Diagnostics.search(mode, term, callback);
+        else if (mode == 0) Diagnostics.criticalSnapshot(callback);
+        else if (mode == 2) Diagnostics.healthSnapshot(callback);
+        else Diagnostics.snapshot(false, callback);
       }
-    };
+    }
+    final LogRefresh refresh = new LogRefresh();
+    logRefresh = refresh;
+    final Runnable reload = () -> refresh.request(0);
+    keyword.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+      public void onViewAttachedToWindow(View v) {}
+      public void onViewDetachedFromWindow(View v) {
+        vpnUiHandler.removeCallbacks(refresh);
+        if (logRefresh == refresh) logRefresh = null;
+      }
+    });
     keyword.addTextChangedListener(new android.text.TextWatcher() {
       public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
       public void onTextChanged(CharSequence s, int start, int before, int count) {}
       public void afterTextChanged(android.text.Editable text) {
-        ++generation[0];
-        keyword.removeCallbacks(reload);
-        keyword.postDelayed(reload, 300);
+        refresh.request(300);
       }
     });
     filter.setOnItemSelectedListener(
@@ -1062,7 +1106,7 @@ public final class MainActivity extends Activity {
                     MainActivity.this,
                     android.R.layout.simple_spinner_item,
                     new String[]{
-                        "刷新日志", "导出完整 ZIP", "复制当前日志", "标记测试现象", "清空本机日志", "内部健康监控（下次连接生效）"
+                        "刷新日志", "导出脱敏 ZIP", "复制脱敏日志（当前筛选）", "标记测试现象", "清空本机日志", "内部健康监控（下次连接生效）"
                     });
                 options.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
                 choice.setAdapter(options);
@@ -1082,7 +1126,16 @@ public final class MainActivity extends Activity {
                                 exportDiagnostics();
                                 break;
                               case 2 :
-                                copyDiagnostics(report.getText().toString());
+                                Diagnostics.forClipboard(
+                                    filter.getSelectedItemPosition(), keyword.getText().toString(),
+                                    content -> {
+                                      if (foreground && !disposed && dialog.isShowing())
+                                        copyDiagnostics(content);
+                                    },
+                                    error -> {
+                                      if (foreground && !disposed && dialog.isShowing())
+                                        Toast.makeText(MainActivity.this, error, Toast.LENGTH_SHORT).show();
+                                    });
                                 break;
                               case 3 :
                                 markDiagnostic(reload);
@@ -2112,7 +2165,7 @@ public final class MainActivity extends Activity {
     settingNote(extra, "VPN DNS 接管", "这是 VPN 内部 DNS 接管地址（默认 1.1.1.1），不再决定服务端实际解析器。");
     final EditText resolver = field(
         extra, "VPN DNS 接管 IPv4", vp.getString(VpnSettings.DNS, VpnSettings.DEFAULT_DNS), true);
-    settingNote(extra, "引导地址", "自定义 DoH 或节点域名需要时填写，每行 域名=IP,IP；仅接受公网数字地址，TLS 仍验证域名。");
+    settingNote(extra, "引导地址", "自定义 DoH 或节点域名需要时填写，每行 域名=IP,IP；仅接受公网数字地址，TLS 仍验证域名。指定本地 DoH 域名地址后，仅使用指定地址，不再回退到内置 DoT。");
     final EditText hosts = field(extra, "DNS Hosts", vp.getString(DnsProfile.HOSTS, ""), true);
     hosts.setSingleLine(false);
     hosts.setInputType(
@@ -2243,6 +2296,18 @@ public final class MainActivity extends Activity {
     final Switch udpRelay = vpnSwitch(box, "UDP 转发", vpnPrefs.getBoolean(VpnSettings.UDP_RELAY, false));
     settingNote(
         box, null, "默认优先 H3。环境不支持、初始化失败或 QUIC 无响应时自动回退至 H2，首页显示原因。证书或身份校验失败时阻止该请求。设置在重连后生效。");
+    final Switch dualH3 = vpnSwitch(box, "H3 多连接实验", vpnPrefs.getBoolean(VpnSettings.DUAL_H3, false));
+    settingNote(box, null, "用于 UDP 中转。关闭时使用单连接。开启后可选固定双连接对照或动态模式，强制 H2 时无效。");
+    final Switch adaptiveH3 = vpnSwitch(box, "H3 动态扩缩容实验",
+        vpnPrefs.getBoolean(VpnSettings.ADAPTIVE_H3, false));
+    adaptiveH3.setEnabled(dualH3.isChecked());
+    dualH3.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+      public void onCheckedChanged(CompoundButton button, boolean checked) {
+        adaptiveH3.setEnabled(checked);
+        if (!checked) adaptiveH3.setChecked(false);
+      }
+    });
+    settingNote(box, null, "按设备资源和服务端压力逐条扩容，观察传输收益，低负载时逐条排空。关闭本项可对照固定双连接。保存并重连生效。");
     final Switch ats = vpnSwitch(box, "ATS 自适应调度", vpnPrefs.getBoolean(VpnSettings.ATS, false));
     settingNote(box, null, "根据负载和流控调整批处理，减少小包开销和拥塞；不改变认证或加密。");
     final Switch ppl = vpnSwitch(box, "PPL 协议帧随机填充", vpnPrefs.getBoolean(VpnSettings.PPL, true));
@@ -2310,6 +2375,8 @@ public final class MainActivity extends Activity {
                     v6,
                     udpRelay,
                     udpCompat,
+                    dualH3,
+                    adaptiveH3,
                     ats,
                     ppl,
                     tfo,
@@ -2346,6 +2413,8 @@ public final class MainActivity extends Activity {
       Switch v6,
       Switch udpRelay,
       Switch udpCompat,
+      Switch dualH3,
+      Switch adaptiveH3,
       Switch ats,
       Switch ppl,
       Switch tfo,
@@ -2414,6 +2483,8 @@ public final class MainActivity extends Activity {
           .putBoolean(VpnSettings.IPV6, v.ipv6)
           .putBoolean(VpnSettings.UDP_RELAY, v.udpRelay)
           .putBoolean(VpnSettings.H2_UDP, udpCompat.isChecked())
+          .putBoolean(VpnSettings.DUAL_H3, dualH3.isChecked())
+          .putBoolean(VpnSettings.ADAPTIVE_H3, dualH3.isChecked() && adaptiveH3.isChecked())
           .putBoolean(VpnSettings.ATS, v.ats)
           .putBoolean(VpnSettings.PPL, v.ppl)
           .putBoolean(VpnSettings.TFO, v.tfo)
@@ -2444,7 +2515,7 @@ public final class MainActivity extends Activity {
         || pendingVpnAuthId == null)
       return false;
     for (Node n : nodes) {
-      if (!selected.equals(n.id) || n.echRequired)
+      if (!selected.equals(n.id) || n.echBlocked)
         continue;
       if (!pendingVpnOrigin.equals("https://" + n.host + ":" + n.port))
         continue;
@@ -2634,6 +2705,7 @@ public final class MainActivity extends Activity {
     super.onStart();
     Diagnostics.foreground(true);
     foreground = true;
+    if (logRefresh != null) vpnUiHandler.post(logRefresh);
     vpnUiHandler.removeCallbacks(vpnUi);
     vpnUiHandler.post(vpnUi);
     if (channelRefresh != null) {
@@ -2659,6 +2731,7 @@ public final class MainActivity extends Activity {
       intro = null;
     }
     foreground = false;
+    if (logRefresh != null) vpnUiHandler.removeCallbacks(logRefresh);
     if (channelRefresh != null) vpnUiHandler.removeCallbacks(channelRefresh);
     vpnUiHandler.removeCallbacks(vpnUi);
     if (panel != null)
@@ -3432,8 +3505,8 @@ public final class MainActivity extends Activity {
     }
 
     private String measure(final Node n, long start) throws Exception {
-      if (n.echRequired)
-        return "节点要求 ECH，已跳过";
+      if (n.echBlocked)
+        return n.echPolicy.notice;
       NodeFields fields = new NodeFields(n.raw);
       String auth = fields.values.get("auth_id");
       if (!NodeFields.validId(auth))
@@ -3450,7 +3523,7 @@ public final class MainActivity extends Activity {
               .getBoolean("allow_mldsa_software_v3", false))
         return "请先确认连接授权";
       boolean hybrid = NodeFields.hybridRequired(fields.values.get("require_hybrid_kem"));
-      LocalSocks lane = MengVpnService.testLane(n.id, origin, auth, hybrid);
+      LocalSocks lane = MengVpnService.testLane(n.id, origin, auth, hybrid, fields.echConfig());
       boolean warm = lane != null;
       try {
         if (!warm) {
@@ -3473,7 +3546,7 @@ public final class MainActivity extends Activity {
                   return ips;
                 }
               },
-              hybrid);
+              hybrid, fields.echConfig());
           if (isInterrupted() || cancelled)
             throw new InterruptedException();
           cold.authenticate(origin, auth, DeviceIdentity.loadOrCreate(getApplicationContext()));
@@ -3588,6 +3661,10 @@ public final class MainActivity extends Activity {
         chosen = n;
     if (chosen == null || chosen.host.endsWith(".example.com")) {
       Toast.makeText(this, "请选择真实节点", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (chosen.echBlocked) {
+      Toast.makeText(this, "节点要求 ECH 或参数无效，已跳过 TCP 测速", Toast.LENGTH_SHORT).show();
       return;
     }
     final Node target = chosen;
@@ -3827,7 +3904,7 @@ public final class MainActivity extends Activity {
           String auth = data.values.get("auth_id");
           boolean hybrid = NodeFields.hybridRequired(data.values.get("require_hybrid_kem"));
           LocalSocks live = auth == null ? null : MengVpnService.testLane(n.id,
-              "https://" + n.host + ":" + n.port, auth.toLowerCase(java.util.Locale.ROOT), hybrid);
+              "https://" + n.host + ":" + n.port, auth.toLowerCase(java.util.Locale.ROOT), hybrid, data.echConfig());
           if (live != null) {
             state = live.transportLabel();
           } else {
@@ -3839,7 +3916,7 @@ public final class MainActivity extends Activity {
         } catch (Exception invalid) {
           state = "请检查节点参数";
         }
-        String label = "认证与 TCP    H2 · TLS 1.3\nUDP 中转    " + state;
+        String label = "认证与 TCP    H2 · TLS 1.3\nUDP 中转    " + state + "\n" + n.echPolicy.notice;
         if (!label.contentEquals(channels.getText())) channels.setText(label);
         vpnUiHandler.postDelayed(this, 1000);
       }
@@ -3911,6 +3988,12 @@ public final class MainActivity extends Activity {
                       edited),
                   n.id);
               next.validateImport();
+              if (n.id.equals(NodeTraffic.activeId()) && (next.echPolicy != n.echPolicy
+                  || !java.util.Objects.equals(edited.get("ech_config"), data.values.getOrDefault("ech_config", "")))) {
+                Toast.makeText(MainActivity.this, "请先断开该节点再修改 ECH 配置",
+                    Toast.LENGTH_LONG).show();
+                return;
+              }
               for (Node other : nodes)
                 if (other != n && other.raw.equals(next.raw)) {
                   name.setError("节点已存在");
@@ -3961,10 +4044,10 @@ public final class MainActivity extends Activity {
       Toast.makeText(this, "本机自检进行中", Toast.LENGTH_SHORT).show();
       return;
     }
-    if (node.echRequired) {
+    if (node.echBlocked) {
       dialogBuilder()
-          .setTitle("节点要求 ECH")
-          .setMessage("当前 TLS 实现未接入 ECH，已停止连接。")
+          .setTitle("无法连接")
+          .setMessage(node.echPolicy.notice)
           .setPositiveButton("关闭", null)
           .show();
       return;

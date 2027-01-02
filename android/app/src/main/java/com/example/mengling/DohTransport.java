@@ -113,24 +113,40 @@ final class DohTransport {
               .eventListener(
                   new EventListener() {
                     private String phase = "http";
+                    private long phaseStart = started;
+                    private boolean opened;
+
+                    @Override
+                    public void connectionAcquired(Call call, okhttp3.Connection connection) {
+                      if (!opened) Diagnostics.event("dns", "doh_pool", "reused", -1);
+                      opened = false;
+                      phase = "http";
+                      phaseStart = System.nanoTime();
+                    }
 
                     @Override
                     public void connectStart(Call call, InetSocketAddress endpoint, Proxy proxy) {
+                      opened = true;
                       phase = "tcp";
+                      phaseStart = System.nanoTime();
                     }
 
                     @Override
                     public void secureConnectStart(Call call) {
+                      long now = System.nanoTime();
                       phase = "tls";
                       Diagnostics.event(
-                          "dns", "doh_tcp", "ok", (System.nanoTime() - started) / 1000000L);
+                          "dns", "doh_tcp", "ok", (now - phaseStart) / 1000000L);
+                      phaseStart = now;
                     }
 
                     @Override
                     public void secureConnectEnd(Call call, Handshake handshake) {
+                      long now = System.nanoTime();
                       phase = "http";
                       Diagnostics.event(
-                          "dns", "doh_tls", "ok", (System.nanoTime() - started) / 1000000L);
+                          "dns", "doh_tls", "ok", (now - phaseStart) / 1000000L);
+                      phaseStart = now;
                     }
 
                     @Override
@@ -140,18 +156,19 @@ final class DohTransport {
                         Proxy proxy,
                         Protocol protocol,
                         IOException e) {
+                      opened = false;
                       Diagnostics.failure(
                           "dns",
                           "tls".equals(phase) ? "doh_tls" : "doh_tcp",
                           e,
-                          (System.nanoTime() - started) / 1000000L);
+                          (System.nanoTime() - phaseStart) / 1000000L);
                     }
 
                     @Override
                     public void callFailed(Call call, IOException e) {
                       if ("http".equals(phase))
                         Diagnostics.failure(
-                            "dns", "doh_http", e, (System.nanoTime() - started) / 1000000L);
+                            "dns", "doh_http", e, (System.nanoTime() - phaseStart) / 1000000L);
                     }
                   })
               .connectTimeout(Math.min(4000, timeout), TimeUnit.MILLISECONDS)

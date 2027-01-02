@@ -64,6 +64,17 @@ def secure_dir(path, gid):
     os.chmod(path, 0o710)
 
 
+def root_path_field(text, field, value):
+    # key_file is also legal inside [node_ech]. Never rewrite that table.
+    expected = tomllib.loads(text)
+    expected[field] = str(value)
+    updated, count = re.subn(r'(?m)^' + re.escape(field) + r'[ \t]*=.*$',
+        lambda _: field + ' = ' + json.dumps(str(value), ensure_ascii=False), text, count=1)
+    if count != 1 or tomllib.loads(updated) != expected:
+        raise ValueError('请检查根级证书路径，其他配置不得改变')
+    return updated
+
+
 def prepare_tls(path, temp):
     if not managed(path):
         return None
@@ -100,9 +111,7 @@ def prepare_tls(path, temp):
                     os.fchown(out.fileno(), 0, gid)
                     os.fchmod(out.fileno(), 0o640)
                     out.flush(); os.fsync(out.fileno())
-            text, count = re.subn(r'(?m)^' + k + r'\s*=.*$', lambda _: k + ' = ' + json.dumps(str(target)), text)
-            if count != 1:
-                raise ValueError('证书配置须为独立的根级单行字段: ' + k)
+            text = root_path_field(text, k, target)
         parsed = tomllib.loads(text)
         if any(parsed[k] != str(dest / n) for k, n in zip(('cert_file','key_file'), ('fullchain.pem','privkey.pem'))):
             raise ValueError('证书路径替换失败')
@@ -261,9 +270,7 @@ def renew(path, bin_path):
     text = original.decode()
     cert, key = certificate_paths()
     for k, value in zip(('cert_file', 'key_file'), (cert, key)):
-        text, count = re.subn(r'(?m)^' + k + r'\s*=.*$', lambda _: k + ' = ' + json.dumps(value), text)
-        if count != 1:
-            raise ValueError('请使用菜单 3 编辑证书字段')
+        text = root_path_field(text, k, value)
     transaction(path, bin_path, text.encode(), expected=original)
 
 
@@ -340,7 +347,7 @@ MENU = [
     '3 编辑配置', '4 配置检查', '16 历史回滚', '26 备份配置',
     '32 DNS 设置', '31 防火墙', '19 网页回落', '29 证书管理',
     '17 系统日志', '22 DoH ECH', '21 监控授权', '23 网络优化',
-    '18 功能说明', '24 版本许可', '25 日志管理', '27 卸载程序', '33 移除节点',
+    '18 功能说明', '24 版本许可', '25 日志管理', '27 卸载程序', '33 移除节点', '34 节点 ECH',
 ]
 
 
@@ -531,6 +538,8 @@ def node_line(item, states, w):
         ip, port, h3 = endpoint(cfg)
         routing = cfg.get('routing', {})
         suffix = f' {status} :{port}'
+        if cfg.get('node_ech'):
+            suffix += ' ECH配置双钥' if cfg['node_ech'].get('previous_key_file') else ' ECH已配置'
         if w >= 42:
             suffix += ' 配置 H2+H3' if h3 else ' 配置 H2'
         if w >= 62:
@@ -569,7 +578,7 @@ def dashboard(root, current):
 
 
 GROUPS = dict(a=[1,2,5,6,7,8,20,30,33],b=[9,10,11,12,13,14,15,21],
-              c=[5,17,21],d=[22,23,31,32],g=[3,4,16,19,26],h=[25,27],i=[18,24])
+              c=[5,17,21],d=[22,23,31,32,34],g=[3,4,16,19,26],h=[25,27],i=[18,24])
 
 
 def browse(root, current, select, group=None):
@@ -640,6 +649,91 @@ def choose_upstream(old=None):
         print('请输入上方序号。')
 
 
+def replace_node_ech(text, entry):
+    """Only edit a standalone node_ech table. Verify all other parsed values."""
+    expected = tomllib.loads(text)
+    if 'node_ech' in expected:
+        header = re.search(r'(?m)^[ \t]*\[node_ech\][ \t]*(?:#.*)?$', text)
+        if not header:
+            raise ValueError('请先将节点 ECH 整理为独立的 [node_ech] 配置段')
+        end = re.compile(r'(?m)^[ \t]*\[').search(text, header.end())
+        text = text[:header.start()] + (text[end.start():] if end else '')
+        del expected['node_ech']
+    if entry is not None:
+        expected['node_ech'] = entry
+        text = text.rstrip() + '\n\n[node_ech]\n'
+        for name, value in entry.items():
+            text += name + ' = ' + json.dumps(value, ensure_ascii=False) + '\n'
+    if tomllib.loads(text) != expected:
+        raise ValueError('检测到其他配置变化，取消保存')
+    return text.encode()
+
+
+def node_ech_settings(path, binary):
+    original = path.read_bytes()
+    text = original.decode()
+    cfg = tomllib.loads(text)
+    old = cfg.get('node_ech')
+    if old is not None and (not isinstance(old, dict) or
+            set(old) - {'key_file', 'public_name', 'previous_key_file'}):
+        raise ValueError('不支持的节点 ECH 配置')
+    grace = old is not None and 'previous_key_file' in old
+    wrapped('节点 ECH 配置（磁盘） ' + ('新旧双钥' if grace else '单钥' if old is not None else '关闭'))
+    wrapped('实际协商请看握手统计。换钥后仅发布新链接，旧钥在手动退役并重启之前仍有效。')
+    choice = ask('1 启用  2 轮换  3 退役旧钥  4 关闭  0 返回','0')
+    if choice == '0':
+        return
+    allowed = {'1'} if old is None else {'3' if grace else '2','4'}
+    if choice not in allowed:
+        raise ValueError('当前状态不支持此操作')
+    created = None
+    entry = None
+    if choice in ('1','2'):
+        name = old['public_name'] if old else ask('公开域名').lower()
+        if not cfg.get('public_host') or name == cfg['public_host'].lower() or not name:
+            raise ValueError('需先配置业务域名，且公开域名须与其不同')
+        if managed(path):
+            import pwd
+            account = pwd.getpwnam('mengling')
+            folder = Path('/etc/mengling/ech')
+            secure_dir(folder, grp.getgrnam('mengling').gr_gid)
+        else:
+            folder = path.parent
+        fd, filename = tempfile.mkstemp(prefix='ech-', dir=folder)
+        created = Path(filename)
+        entry = dict(public_name=name, key_file=filename)
+        if old:
+            entry['previous_key_file'] = old['key_file']
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(secrets.token_bytes(32))
+                out.flush()
+                os.fsync(fd)
+                if managed(path):
+                    os.fchown(fd, account.pw_uid, account.pw_gid)
+                os.fchmod(fd, 0o400)
+        except BaseException:
+            created.unlink(missing_ok=True)
+            raise
+    elif choice == '3':
+        wrapped('仍使用旧配置的设备会连接失败。旧文件留供回滚，退役不擦除文件。')
+        entry = dict(old)
+        del entry['previous_key_file']
+    else:
+        wrapped('关闭后不再要求节点 ECH。已有严格客户端不会自动降级。')
+        if ask('确认关闭请输入 OFF') != 'OFF':
+            return
+    try:
+        content = replace_node_ech(text, entry)
+        transaction(path, binary, content, expected=original)
+    except BaseException:
+        # A directory fsync may fail after the configuration has been committed.
+        if created and str(created) not in path.read_text():
+            created.unlink(missing_ok=True)
+        raise
+    wrapped('请在维护窗口用菜单 8 重启，核对状态后用 20 导出。旧密钥文件需单独安全保管。')
+
+
 def ech_settings(path, binary):
     import base64
     import ipaddress
@@ -648,7 +742,7 @@ def ech_settings(path, binary):
     cfg = tomllib.loads(text)
     route = cfg.get('routing', {})
     old = route.get('doh_ech')
-    wrapped('仅用于服务端路由解析域名时访问 DoH 上游，要求 ECH 协商成功。')
+    wrapped('仅用于服务端路由解析时访问 DoH 上游，要求 ECH 协商成功。此设置不启用客户端到节点的 ECH，菜单 34 管理节点 ECH。')
     wrapped('不改变手机到节点的 TLS，也不覆盖客户端转发的 DNS 报文。')
     wrapped('当前配置 ' + (old['host'] + ' / ' + old['address'] if old else '关闭'))
     choice = ask('1 配置或更新  2 关闭  0 返回', '0')
@@ -1517,7 +1611,7 @@ footer {
 SITE_LIMIT = 1000 * 1024
 
 
-PUBLIC_PAGE_HEADERS = b"cache-control: no-store\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\nreferrer-policy: no-referrer\r\ncross-origin-opener-policy: same-origin\r\ncross-origin-resource-policy: same-origin\r\npermissions-policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()\r\ncontent-security-policy: sandbox; default-src 'none'; script-src 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+PUBLIC_PAGE_HEADERS = b"cache-control: no-store\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\nreferrer-policy: no-referrer\r\ncross-origin-opener-policy: same-origin\r\ncross-origin-resource-policy: same-origin\r\npermissions-policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()\r\ncontent-security-policy: sandbox allow-same-origin; default-src 'none'; script-src 'none'; object-src 'none'; connect-src 'none'; frame-src 'none'; worker-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
 
 
 def page_worker():
@@ -1810,6 +1904,7 @@ def site_menu(path,binary):
         print('模式：'+('独立静态首页' if ours else '已有网站'))
         wrapped('站点：'+cfg.get('fallback_web_origin','未配置'))
         wrapped('公开路径：'+' '.join(cfg.get('fallback_web_paths',[])))
+        wrapped("H3 网页随节点 UDP 监听启用。实际可用性需从客户端验证。")
     page=ml_index(folder)
     if ours or page.is_file():
         print('独立首页：'+('文件已存在' if page.is_file() else '文件缺失'))
@@ -1925,6 +2020,7 @@ def local_origin(cfg, default):
 
 
 def published_paths(cfg):
+    wrapped("仅公开列出的静态路径。请逐项加入页面引用的样式、图片和音视频。普通文件上限 1 MiB，音视频上限 8 MiB。")
     paths=list(dict.fromkeys(ask('精确公开路径，空格分隔，首项须能访问',
         ' '.join(cfg.get('fallback_web_paths',[])) or '/ /index.html').split()))
     if not paths:
@@ -2149,9 +2245,7 @@ def deploy(item, binary, cert, key, expected_host=None):
         return
     text = original.decode()
     for field, source in [('cert_file', cert), ('key_file',key)]:
-        text,n = re.subn(r'(?m)^'+field+r'[ \t]*=.*$',lambda _: field+' = '+json.dumps(str(source)),text)
-        if n != 1:
-            raise ValueError('证书路径应为独立单行字段')
+        text = root_path_field(text, field, source)
     running = active(unit)
     transaction(path,binary,text.encode(),expected=original,cert_unit=unit,apply_live=running)
     print(name,'新证书已生效' if running else '已更新配置，节点保持停止')
@@ -2287,6 +2381,40 @@ def cert_menu(root,binary,current):
             print('已绑定。其他共用此证书的节点请分别绑定。')
 
 
+def removal_site(path, dest, rollback):
+    folder, _, _ = site_names(path)
+    definitions = {}
+    for p in site_units(path, 0):
+        if os.path.lexists(p):
+            site_object(p.parent, True)
+            site_object(p)
+            data = p.read_bytes()
+            if not data.startswith(SITE_HEADER.encode()):
+                raise ValueError('保留非面板管理的文件 '+str(p))
+            definitions[p] = (data, stat.S_IMODE(p.stat().st_mode))
+    if definitions:
+        rollback.callback(run, 'systemctl', 'daemon-reload')
+    def restore(p, data, mode):
+        if not os.path.lexists(p):
+            site_file(p, data, mode)
+        elif p.is_symlink() or p.read_bytes() != data:
+            raise ValueError('恢复时发现文件已变更 '+str(p))
+    for p, (data, mode) in definitions.items():
+        rollback.callback(restore, p, data, mode)
+    site_stop(path)
+    if folder.exists():
+        site_object(folder, True)
+        page = ml_index(folder)
+        if os.path.lexists(page):
+            site_object(page)
+            data = page.read_bytes()
+            site_file(dest/'homepage.html', data)
+            rollback.callback(restore, page, data, stat.S_IMODE(page.stat().st_mode))
+            page.unlink()
+        folder.rename(dest/'site')
+        rollback.callback((dest/'site').rename, folder)
+
+
 def remove_node(root,current):
     unit,name,path = next(x for x in nodes(root) if x[0]==current)
     with open(path.parent/('.'+path.name+'.lock'),'a') as lock:
@@ -2309,8 +2437,18 @@ def remove_node(root,current):
         shutil.copyfile(path,dest/path.name)
         was_active = active(unit)
         enabled = command('systemctl','is-enabled',unit)=='enabled'
-        moved = []
-        try:
+        # PartOf can stop the socket as soon as the node stops.
+        _, _, site_key = site_names(path)
+        running = {site_key+ext for ext in ('.socket', '.service')
+                   if (SYSTEM/(site_key+ext)).exists() and active(site_key+ext)}
+        with contextlib.ExitStack() as rollback:
+            if was_active:
+                rollback.callback(run,'systemctl','start',unit)
+            if enabled:
+                rollback.callback(run,'systemctl','enable',unit)
+            for ext in ('.service', '.socket'):
+                if site_key+ext in running:
+                    rollback.callback(run,'systemctl','start',site_key+ext)
             run('systemctl','disable','--now',unit)
             if active(unit):
                 raise ValueError('节点未停止')
@@ -2322,27 +2460,10 @@ def remove_node(root,current):
                     if source.is_symlink():
                         raise ValueError('跳过不安全的链接')
                     source.rename(dest/source.name)
-                    moved.append(source)
-            folder,_,_=site_names(path)
-            site_stop(path)
-            if folder.exists():
-                site_object(folder,True)
-                page=ml_index(folder)
-                if os.path.lexists(page):
-                    site_object(page)
-                    site_file(dest/'homepage.html',page.read_bytes())
-                folder.rename(dest/'site')
-                if (dest/'homepage.html').exists():
-                    page.unlink()
+                    rollback.callback((dest/source.name).rename,source)
+            removal_site(path, dest, rollback)
             path.unlink()
-        except BaseException:
-            for source in reversed(moved):
-                (dest/source.name).rename(source)
-            if enabled:
-                run('systemctl','enable',unit)
-            if was_active:
-                run('systemctl','start',unit)
-            raise
+            rollback.pop_all()
         print('已移除节点，保留备份。')
 
 
@@ -2363,6 +2484,8 @@ def main():
                 sync(root,bin_path)
             else:
                 remove_node(root,current)
+    elif action == 'node-ech':
+        node_ech_settings(path,bin_path)
     elif action == 'ech':
         ech_settings(path, bin_path)
     elif action == 'quota-menu':

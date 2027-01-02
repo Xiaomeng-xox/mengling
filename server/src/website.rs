@@ -1,9 +1,13 @@
 //! 仅向固定的本机站点转发允许的 GET 和 HEAD 请求。
 
 use super::admission;
+#[path = "website_response.rs"]
+mod response;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
+#[cfg(target_os = "linux")]
+pub(crate) use response::advertise;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, OnceLock},
@@ -20,12 +24,13 @@ pub fn valid_origin(origin: SocketAddr) -> bool {
 }
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 1024 * 1024;
+const MAX_MEDIA: usize = 8 * MAX_BODY;
 const DEADLINE: Duration = Duration::from_secs(8);
 const UPSTREAM_DEADLINE: Duration = Duration::from_secs(5);
 const POLICY: &str = concat!(
-    "sandbox; default-src 'none'; script-src 'none'; object-src 'none'; ",
+    "sandbox allow-same-origin; default-src 'none'; script-src 'none'; object-src 'none'; ",
     "connect-src 'none'; frame-src 'none'; worker-src 'none'; ",
-    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; ",
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; ",
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 );
 
@@ -57,6 +62,15 @@ fn public_type(headers: &HeaderMap) -> http::HeaderValue {
         "text/html" => "text/html; charset=utf-8",
         "text/plain" => "text/plain; charset=utf-8",
         "text/css" => "text/css; charset=utf-8",
+        "video/webm" => "video/webm",
+        "video/mp4" => "video/mp4",
+        "video/ogg" => "video/ogg",
+        "audio/webm" => "audio/webm",
+        "audio/ogg" => "audio/ogg",
+        "audio/mpeg" => "audio/mpeg",
+        "audio/mp4" => "audio/mp4",
+        "audio/wav" => "audio/wav",
+        "audio/flac" => "audio/flac",
         "image/png" => "image/png",
         "image/jpeg" => "image/jpeg",
         "image/gif" => "image/gif",
@@ -212,18 +226,16 @@ pub fn candidate(req: &http::Request<h2::RecvStream>) -> bool {
         && req.body().is_end_stream()
 }
 struct Page {
+    content_range: Option<http::HeaderValue>,
     code: StatusCode,
     kind: http::HeaderValue,
-    body: Vec<u8>,
+    body: Bytes,
     length: Option<usize>,
 }
 fn error(code: StatusCode) -> Page {
-    let body = code
-        .canonical_reason()
-        .unwrap_or("Error")
-        .as_bytes()
-        .to_vec();
+    let body = Bytes::from_static(code.canonical_reason().unwrap_or("Error").as_bytes());
     Page {
+        content_range: None,
         code,
         kind: http::HeaderValue::from_static("text/plain; charset=utf-8"),
         length: Some(body.len()),
@@ -249,7 +261,7 @@ fn headers<'a>(lines: impl Iterator<Item = &'a str>) -> Result<HeaderMap> {
     }
     Ok(result)
 }
-fn parse_request(data: &[u8]) -> Result<(Method, String)> {
+fn parse_request(data: &[u8]) -> Result<(Method, String, HeaderMap)> {
     ensure!(
         data.len() <= MAX_HEAD && head_end(data) == Some(data.len()),
         "request size/body"
@@ -277,7 +289,7 @@ fn parse_request(data: &[u8]) -> Result<(Method, String)> {
             "host"
         );
     }
-    Ok((method, path.to_owned()))
+    Ok((method, path.to_owned(), h))
 }
 pub fn default_marker() -> String {
     "/_ml/fallback-verify.txt".to_owned()
@@ -410,7 +422,7 @@ fn response_head(data: &[u8]) -> Result<(StatusCode, HeaderMap, usize)> {
     ensure!(
         !h.contains_key("transfer-encoding")
             && !h.contains_key("content-encoding")
-            && ["content-length", "content-type", "location"]
+            && ["content-length", "content-type", "location", "content-range"]
                 .iter()
                 .all(|k| h.get_all(*k).iter().count() <= 1),
         "upstream framing"
@@ -497,7 +509,33 @@ fn redirect_path(current: &str, location: &str, policy: &Policy) -> Option<Strin
     (safe_path(&next) && policy.paths.contains(&next)).then_some(next)
 }
 
-async fn follow(method: &Method, path: &str, policy: &Policy) -> Result<Page> {
+// Only forward a single validated range for unconditional requests. Client validators
+// refer to our full-body digest, not to the origin's ETag namespace.
+fn origin_range<'a>(method: &Method, path: &str, headers: &'a HeaderMap) -> Option<&'a str> {
+    if *method != Method::GET || headers.contains_key("if-range")
+        || headers.contains_key("if-none-match") || headers.get_all("range").iter().count() != 1
+        || !matches!(path.rsplit('.').next()?, "webm" | "mp4" | "ogg" | "mp3" | "m4a" | "wav" | "flac") {
+        return None;
+    }
+    let range = headers.get("range")?.to_str().ok()?;
+    if range.len() > 50 { return None; }
+    response::span(range, MAX_MEDIA)?.ok()?;
+    Some(range)
+}
+
+fn checked_range(h: &HeaderMap, spec: &str) -> Result<http::HeaderValue> {
+    let raw = h.get("content-range").context("missing content-range")?.to_str()?;
+    let (_, total) = raw.split_once('/').context("invalid content-range")?;
+    let size = total.parse::<usize>()?;
+    ensure!(size <= body_limit(h), "upstream representation too large");
+    let span = response::span(spec, size).and_then(|r| r.ok()).context("invalid range")?;
+    let expected = format!("bytes {}-{}/{size}", span.start, span.end - 1);
+    let count = h.get("content-length").context("missing length")?.to_str()?.parse::<usize>()?;
+    ensure!(raw == expected && count == span.len(), "inconsistent partial response");
+    Ok(expected.parse()?)
+}
+
+async fn follow(method: &Method, path: &str, policy: &Policy, range: Option<&str>) -> Result<Page> {
     let mut current = path.to_owned();
     let mut seen = std::collections::BTreeSet::new();
     for hop in 0..=MAX_REDIRECTS {
@@ -506,16 +544,20 @@ async fn follow(method: &Method, path: &str, policy: &Policy) -> Result<Page> {
             return Ok(error(StatusCode::BAD_GATEWAY));
         }
         let mut s = verified_socket(policy).await?;
+        let extra = range.map(|r| format!("Range: {r}\r\n")).unwrap_or_default();
         let req = format!(
-            "{} {} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n",
+            "{} {} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nAccept-Encoding: identity\r\n{extra}\r\n",
             method, current
         );
         s.write_all(req.as_bytes()).await?;
         let mut data = Vec::new();
-        s.take((MAX_HEAD + MAX_BODY + 1) as u64)
-            .read_to_end(&mut data)
-            .await?;
-        ensure!(data.len() <= MAX_HEAD + MAX_BODY, "upstream size");
+        let mut part = [0; 2048];
+        while head_end(&data).is_none() {
+            ensure!(data.len() < MAX_HEAD, "upstream headers");
+            let n = s.read(&mut part).await?;
+            ensure!(n > 0, "upstream incomplete");
+            data.extend_from_slice(&part[..n]);
+        }
         let (code, h, split) = response_head(&data)?;
         if matches!(code.as_u16(), 301 | 302 | 303 | 307 | 308) {
             if hop == MAX_REDIRECTS {
@@ -534,21 +576,53 @@ async fn follow(method: &Method, path: &str, policy: &Policy) -> Result<Page> {
         if code.is_server_error() {
             anyhow::bail!("upstream unavailable");
         }
-        if code != StatusCode::OK {
+        if code == StatusCode::RANGE_NOT_SATISFIABLE && range.is_some() {
+            return Ok(error(code));
+        }
+        let partial = if code == StatusCode::PARTIAL_CONTENT {
+            Some(checked_range(&h, range.context("unexpected partial response")?)?)
+        } else {
+            ensure!(!h.contains_key("content-range"), "unexpected origin range");
+            None
+        };
+        if code != StatusCode::OK && partial.is_none() {
             return Ok(error(if matches!(code.as_u16(), 400 | 403 | 404 | 405) {
                 code
             } else {
                 StatusCode::BAD_GATEWAY
             }));
         }
-        return page_body(data, *method == Method::HEAD, code, h, split);
+        let limit = body_limit(&h);
+        let declared = h
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > limit) {
+            return Ok(error(StatusCode::BAD_GATEWAY));
+        }
+        // Read at most one excess byte to detect framing errors. Avoid growing an
+        // 8 MiB allocation twice at EOF when the origin supplies an exact length.
+        let expected = if *method == Method::HEAD {
+            0
+        } else {
+            declared.unwrap_or(limit)
+        };
+        let end = split + expected + 1;
+        if declared.is_some() {
+            data.reserve_exact(end.saturating_sub(data.len()));
+        }
+        let room = end.saturating_sub(data.len());
+        s.take(room as u64).read_to_end(&mut data).await?;
+        let mut page = page_body(data, *method == Method::HEAD, code, h, split)?;
+        page.content_range = partial;
+        return Ok(page);
     }
     Ok(error(StatusCode::BAD_GATEWAY))
 }
 
 // 复用正常访问的校验流程，避免把“端口在监听”误判为网站可用。
 pub async fn preflight(origin: SocketAddr, path: &str) -> Result<()> {
-    let page = fetch(&Method::GET, path, origin).await;
+    let page = fetch(&Method::GET, path, origin, &HeaderMap::new()).await;
     match page.code {
         StatusCode::OK => Ok(()),
         StatusCode::NOT_FOUND => anyhow::bail!("首个公开页面不存在，请检查公开路径"),
@@ -559,7 +633,7 @@ pub async fn preflight(origin: SocketAddr, path: &str) -> Result<()> {
     }
 }
 
-async fn fetch(method: &Method, path: &str, origin: SocketAddr) -> Page {
+async fn fetch(method: &Method, path: &str, origin: SocketAddr, headers: &HeaderMap) -> Page {
     let Some(policy) = BACKEND.get() else {
         return error(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -574,7 +648,17 @@ async fn fetch(method: &Method, path: &str, origin: SocketAddr) -> Page {
     let Some(mut attempt) = Attempt::begin() else {
         return error(StatusCode::SERVICE_UNAVAILABLE);
     };
-    match timeout(UPSTREAM_DEADLINE, follow(method, path, policy)).await {
+    let range = origin_range(method, path, headers);
+    let load = async {
+        let page = follow(method, path, policy, range).await?;
+        // Recompute 416 from a bounded complete representation under the same deadline.
+        if range.is_some() && page.code == StatusCode::RANGE_NOT_SATISFIABLE {
+            follow(method, path, policy, None).await
+        } else {
+            Ok(page)
+        }
+    };
+    match timeout(UPSTREAM_DEADLINE, load).await {
         Ok(Ok(page)) if attempt.finish(true) => page,
         Ok(Ok(_)) => error(StatusCode::SERVICE_UNAVAILABLE),
         _ => {
@@ -584,14 +668,24 @@ async fn fetch(method: &Method, path: &str, origin: SocketAddr) -> Page {
     }
 }
 
+fn body_limit(h: &HeaderMap) -> usize {
+    let t = public_type(h);
+    if t.as_bytes().starts_with(b"audio/") || t.as_bytes().starts_with(b"video/") {
+        MAX_MEDIA
+    } else {
+        MAX_BODY
+    }
+}
+
 fn page_body(
-    mut data: Vec<u8>,
+    data: Vec<u8>,
     head: bool,
     code: StatusCode,
     h: HeaderMap,
     split: usize,
 ) -> Result<Page> {
     let actual = data.len() - split;
+    let limit = body_limit(&h);
     // HEAD 的长度描述对应 GET 的正文，不能用空响应推断网页大小。
     let length = match h.get("content-length") {
         Some(v) => {
@@ -605,8 +699,8 @@ fn page_body(
         None => Some(actual),
     };
     ensure!(
-        length.is_none_or(|n| n <= MAX_BODY)
-            && actual <= MAX_BODY
+        length.is_none_or(|n| n <= limit)
+            && actual <= limit
             && (if head {
                 actual == 0
             } else {
@@ -615,9 +709,9 @@ fn page_body(
         "upstream body size"
     );
     let kind = public_type(&h);
-    data.copy_within(split.., 0);
-    data.truncate(actual);
+    let data = Bytes::from(data).slice(split..);
     Ok(Page {
+        content_range: None,
         code,
         kind,
         body: data,
@@ -634,24 +728,27 @@ pub async fn h2(
         return reject_page(tx, 404);
     }
     // Hold the public-site quota through response transmission, not just upstream read.
-    let _slot = match site_slot(ip).await {
+    let admission = tokio::select! {
+        _ = std::future::poll_fn(|cx| tx.poll_reset(cx)) => return,
+        slot = site_slot(ip) => slot,
+    };
+    let _slot = match admission {
         Ok(permit) => permit,
         Err(code) => return reject_page(tx, code),
     };
     let _ = timeout(DEADLINE, async move {
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
-        drop(req);
+        let (parts, _) = req.into_parts();
         let head = method == Method::HEAD;
-        let p = fetch(&method, &path, origin).await;
-        let resp = public_response(p.code, p.kind, p.length)?;
-        let mut out = tx.send_response(resp, head || p.body.is_empty())?;
-        if head || p.body.is_empty() {
-            return Ok::<(), anyhow::Error>(());
-        }
-        let mut data = Bytes::from(p.body);
+        let p = tokio::select! {
+            _ = std::future::poll_fn(|cx| tx.poll_reset(cx)) => return Ok(()),
+            p = fetch(&method, &path, origin, &parts.headers) => p,
+        };
+        let response::Output { headers, mut data } = response::build(p, head, &parts.headers)?;
+        let mut out = tx.send_response(headers, data.is_empty())?;
         while !data.is_empty() {
-            out.reserve_capacity(data.len());
+            out.reserve_capacity(data.len().min(16384));
             let n = if out.capacity() > 0 {
                 out.capacity()
             } else {
@@ -664,14 +761,14 @@ pub async fn h2(
                 tokio::task::yield_now().await;
                 continue;
             }
-            let chunk = data.split_to(n.min(data.len()));
+            let chunk = data.split_to(n.min(data.len()).min(16384));
             out.send_data(chunk, data.is_empty())?;
         }
-        Ok(())
+        Ok::<(), anyhow::Error>(())
     })
     .await;
 }
-async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Method, String)> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(Method, String, HeaderMap)> {
     let mut buf = Vec::new();
     let mut part = [0u8; 1024];
     loop {
@@ -692,7 +789,7 @@ pub async fn http1<S: AsyncRead + AsyncWrite + Unpin>(
     timeout(DEADLINE, async move {
         let request = read_request(&mut stream).await;
         let (head, p) = match request {
-            Ok((method, path)) => {
+            Ok((method, path, headers)) => {
                 let head = method == Method::HEAD;
                 if !published(&path) {
                     return write_http1(&mut stream, error(StatusCode::NOT_FOUND), head).await;
@@ -705,8 +802,8 @@ pub async fn http1<S: AsyncRead + AsyncWrite + Unpin>(
                             .await;
                     }
                 };
-                let p = fetch(&method, &path, origin).await;
-                return write_http1(&mut stream, p, head).await;
+                let p = fetch(&method, &path, origin, &headers).await;
+                return send_http1(&mut stream, response::build(p, head, &headers)?).await;
             }
             Err(_) => (false, error(StatusCode::BAD_REQUEST)),
         };
@@ -716,11 +813,15 @@ pub async fn http1<S: AsyncRead + AsyncWrite + Unpin>(
     .context("public website timeout")?
 }
 async fn write_http1<S: AsyncWrite + Unpin>(stream: &mut S, p: Page, head: bool) -> Result<()> {
-    let response = public_response(p.code, p.kind, p.length)?;
+    send_http1(stream, response::build(p, head, &HeaderMap::new())?).await
+}
+async fn send_http1<S: AsyncWrite + Unpin>(stream: &mut S, out: response::Output) -> Result<()> {
+    let response = out.headers;
+    let code = response.status();
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nConnection: close\r\n",
-        p.code.as_u16(),
-        p.code.canonical_reason().unwrap_or("Error")
+        code.as_u16(),
+        code.canonical_reason().unwrap_or("Error")
     );
     for (name, value) in response.headers().iter() {
         header.push_str(name.as_str());
@@ -730,10 +831,127 @@ async fn write_http1<S: AsyncWrite + Unpin>(stream: &mut S, p: Page, head: bool)
     }
     header.push_str("\r\n");
     stream.write_all(header.as_bytes()).await?;
-    if !head {
-        stream.write_all(&p.body).await?;
-    }
+    stream.write_all(&out.data).await?;
     stream.shutdown().await?;
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::safe_path;
+
+    #[test]
+    fn published_paths_exclude_private_routes_and_dot_segments() {
+        for path in ["/", "/guide/index.html", "/v30", "/a-b_c/~image.png"] {
+            assert!(safe_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "relative",
+            "//host",
+            "/v3",
+            "/V3/auth",
+            "/_Ml/status",
+            "/a/../b",
+            "/.env",
+            "/a/%2e",
+            "/a\\b",
+            "/a?x",
+        ] {
+            assert!(!safe_path(path), "{path}");
+        }
+        assert!(safe_path(&format!("/{}", "a".repeat(2047))));
+        assert!(!safe_path(&format!("/{}", "a".repeat(2048))));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod h3_site {
+    use super::*;
+    use quiche::h3::{Header, NameValue};
+    use tokio::sync::OwnedSemaphorePermit;
+
+    pub struct Request {
+        method: Method,
+        path: String,
+        headers: HeaderMap,
+        origin: SocketAddr,
+    }
+
+    pub fn request(method: &str, path: &str, list: &[Header]) -> Option<Request> {
+        let origin = BACKEND.get()?.origin;
+        if !safe_path(path) || !matches!(method, "GET" | "HEAD") {
+            return None;
+        }
+        let mut headers = HeaderMap::new();
+        for h in list {
+            match h.name() {
+                b":scheme" | b":authority" | b":method" | b":path" => continue,
+                name => {
+                    let key = http::HeaderName::from_bytes(name).ok()?;
+                    let value = http::HeaderValue::from_bytes(h.value()).ok()?;
+                    headers.append(key, value);
+                }
+            }
+        }
+        if !safe_headers(&headers) {
+            return None;
+        }
+        Some(Request {
+            method: method.parse().ok()?,
+            path: path.to_owned(),
+            headers,
+            origin,
+        })
+    }
+
+    pub struct Reply {
+        pub headers: Option<Vec<Header>>,
+        pub data: Bytes,
+        _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    }
+
+    pub async fn serve(ip: IpAddr, req: Request) -> Result<Reply> {
+        let head = req.method == Method::HEAD;
+        let (p, permits) = if !published(&req.path) {
+            (error(StatusCode::NOT_FOUND), None)
+        } else {
+            match site_slot(ip).await {
+                Ok(slot) => (fetch(&req.method, &req.path, req.origin, &req.headers).await, Some(slot)),
+                Err(code) => (error(StatusCode::from_u16(code)?), None),
+            }
+        };
+        let out = response::build(p, head, &req.headers)?;
+        let mut fields = vec![Header::new(
+            b":status",
+            out.headers.status().as_str().as_bytes(),
+        )];
+        fields.extend(
+            out.headers
+                .headers()
+                .iter()
+                .map(|(n, v)| Header::new(n.as_str().as_bytes(), v.as_bytes())),
+        );
+        Ok(Reply {
+            headers: Some(fields),
+            data: out.data,
+            _permits: permits,
+        })
+    }
+}
+
+#[test]
+fn origin_media_validation() {
+    let mut h = HeaderMap::new();
+    h.insert("range", "bytes=-97".parse().unwrap());
+    assert_eq!(origin_range(&Method::GET, "/large.mp4", &h), Some("bytes=-97"));
+    h.insert("if-range", "old".parse().unwrap());
+    assert!(origin_range(&Method::GET, "/large.mp4", &h).is_none());
+    h.insert("content-type", "video/mp4".parse().unwrap());
+    h.insert("content-range", "bytes 903-999/1000".parse().unwrap());
+    h.insert("content-length", "97".parse().unwrap());
+    assert!(checked_range(&h, "bytes=-97").is_ok());
+    assert!(checked_range(&h, "bytes=0-96").is_err());
+    h.insert("content-length", "96".parse().unwrap());
+    assert!(checked_range(&h, "bytes=-97").is_err());
+}

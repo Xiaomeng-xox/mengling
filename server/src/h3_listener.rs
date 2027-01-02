@@ -1,6 +1,9 @@
 //! 驱动 QUIC 收发、连接定时器和 HTTP 数据报分发。
 
-use crate::h3_flow::{Link, Reply};
+#[path = "h3_web.rs"]
+mod web;
+use crate::diagnostic::{H3Meter, Outcome, Transit};
+use crate::h3_flow::{Incoming, Link, Reply};
 use quiche::h3::NameValue;
 use tokio::sync::mpsc;
 fn unpack(buf: &[u8]) -> Option<(u64, &[u8])> {
@@ -31,11 +34,62 @@ pub(super) const MTU: usize = 1350;
 
 type Timers = BTreeSet<(Instant, [u8; CID])>;
 
+enum ResponseState {
+    Sent,
+    Blocked,
+    Cancelled,
+}
+
+fn response_state(result: h3::Result<()>) -> Result<ResponseState> {
+    match result {
+        Ok(()) => Ok(ResponseState::Sent),
+        Err(h3::Error::StreamBlocked) => Ok(ResponseState::Blocked),
+        Err(
+            h3::Error::RequestRejected
+            | h3::Error::TransportError(
+                quiche::Error::StreamStopped(_)
+                | quiche::Error::StreamReset(_)
+                | quiche::Error::InvalidStreamState(_),
+            ),
+        ) => Ok(ResponseState::Cancelled),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn respond(
+    http: &mut h3::Connection,
+    quic: &mut quiche::Connection,
+    id: u64,
+    accepted: bool,
+) -> Result<ResponseState> {
+    if accepted {
+        response_state(http.send_response(
+            quic,
+            id,
+            &[
+                h3::Header::new(b":status", b"200"),
+                h3::Header::new(b"capsule-protocol", b"?1"),
+            ],
+            false,
+        ))
+    } else {
+        response_state(http.send_response(quic, id, &[h3::Header::new(b":status", b"403")], true))
+    }
+}
+
+fn reset(quic: &mut quiche::Connection, id: u64) {
+    let _ = quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+    let _ = quic.stream_shutdown(id, quiche::Shutdown::Write, 0x10c);
+}
+
 struct Peer {
     scheduled: Option<Instant>,
+    responses: HashMap<u64, Instant>,
+    pages: HashMap<u64, web::Stream>,
+    website_only: bool,
     nonce: Arc<str>,
     owner: Option<String>,
-    flows: HashMap<u64, mpsc::Sender<(Vec<u8>, usize)>>,
+    flows: HashMap<u64, mpsc::Sender<Incoming>>,
     ingress_full: u64,
     too_large: u64,
     egress_full: u64,
@@ -44,6 +98,7 @@ struct Peer {
     unauth: Option<(OwnedSemaphorePermit, admission::Lease<IpAddr>)>,
     remote: SocketAddr,
     quic: quiche::Connection,
+    ech_required: bool,
     http: Option<h3::Connection>,
     pending: Option<(Instant, SocketAddr, Vec<u8>)>,
     retry_send: bool,
@@ -56,8 +111,40 @@ impl Peer {
     fn deadline(&self) -> Instant {
         let timer = self.quic.timeout_instant().unwrap_or(self.expires);
         timer
+            .min(
+                self.responses
+                    .values()
+                    .copied()
+                    .min()
+                    .unwrap_or(self.expires),
+            )
+            .min(
+                self.pages
+                    .values()
+                    .map(|s| s.deadline)
+                    .min()
+                    .unwrap_or(self.expires),
+            )
             .min(self.expires)
             .min(self.pending.as_ref().map_or(self.expires, |p| p.0))
+    }
+
+    fn expire_responses(&mut self, now: Instant) {
+        self.pages.retain(|&id, page| {
+            if now < page.deadline {
+                return true;
+            }
+            reset(&mut self.quic, id);
+            false
+        });
+        self.responses.retain(|&id, deadline| {
+            if now < *deadline {
+                return true;
+            }
+            self.flows.remove(&id);
+            reset(&mut self.quic, id);
+            false
+        });
     }
 
     // One timer per peer. Never accumulate obsolete deadlines on a busy connection.
@@ -78,23 +165,60 @@ impl Peer {
         settings: &h3::Config,
         cid: &[u8],
         down: &mpsc::Sender<Reply>,
+        web_tx: &mpsc::Sender<web::Complete>,
         reap: &Arc<tokio::sync::Notify>,
+        meter: Option<&Arc<H3Meter>>,
     ) -> Result<()> {
         if !self.quic.is_established() || self.quic.is_draining() {
             return Ok(());
         }
         if self.http.is_none() {
             anyhow::ensure!(self.quic.application_proto() == b"h3");
+            crate::handshake::H3.boring(self.quic.as_mut(), self.ech_required)?;
+            if self.ech_required {
+                crate::diagnostic::event("INFO carrier stage=h3_ech_accepted".into());
+            }
             self.http = Some(h3::Connection::with_transport(&mut self.quic, settings)?);
         }
+        self.expire_responses(Instant::now());
         let http = self
             .http
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("missing h3"))?;
+        // A grant has already been consumed. Only the response headers may be retried.
+        if !self.responses.is_empty() {
+            for id in self.quic.writable() {
+                if !self.responses.contains_key(&id) {
+                    continue;
+                }
+                let accepted = self.flows.contains_key(&id);
+                if !self.flows.get(&id).is_some_and(mpsc::Sender::is_closed) {
+                    match respond(http, &mut self.quic, id, accepted)? {
+                        ResponseState::Blocked => continue,
+                        ResponseState::Sent => {
+                            self.responses.remove(&id);
+                            continue;
+                        }
+                        ResponseState::Cancelled => (),
+                    }
+                }
+                self.responses.remove(&id);
+                self.flows.remove(&id);
+                reset(&mut self.quic, id);
+            }
+        }
         loop {
             match http.poll(&mut self.quic) {
                 Ok((id, h3::Event::Headers { list, more_frames })) => {
-                    anyhow::ensure!(id % 4 == 0 && !self.flows.contains_key(&id));
+                    anyhow::ensure!(
+                        id % 4 == 0
+                            && !self.flows.contains_key(&id)
+                            && !self.responses.contains_key(&id)
+                    );
+                    if self.pages.remove(&id).is_some() {
+                        reset(&mut self.quic, id);
+                        continue;
+                    }
                     let value = |key: &[u8]| {
                         let mut it = list.iter().filter(|h| h.name() == key);
                         let first = it.next()?;
@@ -106,6 +230,21 @@ impl Peer {
                     let base = value(b":scheme") == Some("https")
                         && value(b":authority").is_some_and(|s| !s.is_empty());
                     if base
+                        && self.owner.is_none()
+                        && let (Some(method), Some(path)) = (value(b":method"), value(b":path"))
+                        && let Some(request) = crate::website::h3_site::request(method, path, &list)
+                    {
+                        if self.pages.len() >= 8 {
+                            reset(&mut self.quic, id);
+                        } else {
+                            self.website_only = true;
+                            self.pages.insert(id, web::Stream::new(request));
+                            self.expires = Instant::now() + Duration::from_secs(15);
+                        }
+                        continue;
+                    }
+                    if base
+                        && !self.website_only
                         && value(b":method") == Some("GET")
                         && value(b":path") == Some("/v3/h3/bind")
                         && id == 0
@@ -165,35 +304,52 @@ impl Peer {
                             self.owner = Some(owner);
                             self.unauth.take();
                             self.flows.insert(id, tx);
-                            http.send_response(
-                                &mut self.quic,
-                                id,
-                                &[
-                                    h3::Header::new(b":status", b"200"),
-                                    h3::Header::new(b"capsule-protocol", b"?1"),
-                                ],
-                                false,
-                            )?;
+                        }
+                    }
+                    let accepted = self.flows.contains_key(&id);
+                    match respond(http, &mut self.quic, id, accepted)? {
+                        ResponseState::Sent => (),
+                        ResponseState::Blocked => {
+                            self.responses
+                                .insert(id, Instant::now() + Duration::from_secs(8));
+                        }
+                        ResponseState::Cancelled => {
+                            self.flows.remove(&id);
+                            reset(&mut self.quic, id);
                             continue;
                         }
                     }
-                    http.send_response(
-                        &mut self.quic,
-                        id,
-                        &[h3::Header::new(b":status", b"403")],
-                        true,
-                    )?;
-                    let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+                    if !accepted {
+                        let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
+                    }
+                }
+                Ok((id, h3::Event::Finished)) if self.pages.contains_key(&id) => {
+                    if let Some(page) = self.pages.get_mut(&id) {
+                        page.finish(
+                            cid.try_into()?,
+                            self.nonce.clone(),
+                            id,
+                            self.remote.ip(),
+                            web_tx.clone(),
+                        );
+                    }
+                }
+                Ok((id, h3::Event::Data)) if self.pages.remove(&id).is_some() => {
+                    reset(&mut self.quic, id);
                 }
                 Ok((0, h3::Event::Data)) => anyhow::bail!("unexpected binding body"),
-                Ok((id, h3::Event::Finished | h3::Event::Reset(_) | h3::Event::Data)) => {
+                Ok((id, h3::Event::Reset(_))) => {
+                    self.pages.remove(&id);
+                    self.responses.remove(&id);
+                    self.flows.remove(&id);
+                    reset(&mut self.quic, id);
+                }
+                Ok((id, h3::Event::Finished | h3::Event::Data)) => {
                     // A rejected request already has a final response queued.
                     // Reset only a live CONNECT tunnel, never that response.
                     if self.flows.remove(&id).is_some() {
-                        let _ = self.quic.stream_shutdown(id, quiche::Shutdown::Read, 0x10c);
-                        let _ = self
-                            .quic
-                            .stream_shutdown(id, quiche::Shutdown::Write, 0x10c);
+                        self.responses.remove(&id);
+                        reset(&mut self.quic, id);
                     }
                 }
                 Ok(_) => (),
@@ -202,19 +358,33 @@ impl Peer {
             }
         }
         while let Ok(buf) = self.quic.dgram_recv_buf() {
+            let Some((id, body)) = unpack(&buf) else {
+                continue;
+            };
+            let mut trace = Transit::new(meter.filter(|_| self.owner.is_some()), body.len());
             if buf.len() > MTU {
                 self.too_large += 1;
+                trace.finish(Outcome::Oversized);
                 continue;
             }
-            if let Some((id, body)) = unpack(&buf)
-                && let Some(tx) = self.flows.get(&id)
-            {
-                if let Ok(permit) = tx.try_reserve() {
+            if self.responses.contains_key(&id) {
+                trace.finish(Outcome::Filtered);
+                continue;
+            }
+            let Some(tx) = self.flows.get(&id) else {
+                continue;
+            };
+            match tx.try_reserve() {
+                Ok(permit) => {
                     let offset = buf.len() - body.len();
-                    permit.send((buf, offset));
-                } else {
-                    self.ingress_full += 1;
+                    trace.enqueue();
+                    permit.send((buf, offset, trace));
                 }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.ingress_full += 1;
+                    trace.finish(Outcome::Full);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
         }
         if !self.flows.is_empty() {
@@ -226,29 +396,45 @@ impl Peer {
         if msg.nonce != self.nonce || !self.flows.contains_key(&msg.stream) {
             return;
         }
-        if let Some(data) = msg.data {
+        if let Some(mut packet) = msg.data {
             if self.flows.get(&msg.stream).is_none_or(|tx| tx.is_closed()) {
                 return;
             }
-            let n = data.len();
-            match self.quic.dgram_max_writable_len() {
-                None => self.datagram_error += 1,
-                Some(max) if n > max => self.too_large += 1,
-                Some(_) if self.quic.is_dgram_send_queue_full() => self.egress_full += 1,
+            let n = packet.data.len();
+            let outcome = match self.quic.dgram_max_writable_len() {
+                None => {
+                    self.datagram_error += 1;
+                    Outcome::Failed
+                }
+                Some(max) if n > max => {
+                    self.too_large += 1;
+                    Outcome::Oversized
+                }
+                Some(_) if self.quic.is_dgram_send_queue_full() => {
+                    self.egress_full += 1;
+                    Outcome::Full
+                }
                 Some(_) => {
-                    if self.quic.dgram_send_buf(data).is_err() {
-                        self.datagram_error += 1;
+                    let Some(activity) = packet.activity.upgrade() else {
+                        return;
+                    };
+                    match self.quic.dgram_send_buf(packet.data) {
+                        Ok(()) => {
+                            activity.submitted(packet.payload_len);
+                            Outcome::Submitted
+                        }
+                        Err(_) => {
+                            self.datagram_error += 1;
+                            Outcome::Failed
+                        }
                     }
                 }
-            }
+            };
+            packet.trace.finish(outcome);
         } else {
+            self.responses.remove(&msg.stream);
             self.flows.remove(&msg.stream);
-            let _ = self
-                .quic
-                .stream_shutdown(msg.stream, quiche::Shutdown::Read, 0x10c);
-            let _ = self
-                .quic
-                .stream_shutdown(msg.stream, quiche::Shutdown::Write, 0x10c);
+            reset(&mut self.quic, msg.stream);
         }
     }
     fn flush(&mut self, socket: &UdpSocket) -> Result<()> {
@@ -267,6 +453,18 @@ impl Peer {
                 }
                 self.socket_error += 1;
             }
+        }
+        if !self.pages.is_empty()
+            && let Some(http) = self.http.as_mut()
+        {
+            self.pages
+                .retain(|&id, page| match page.write(id, http, &mut self.quic) {
+                    Ok(done) => !done,
+                    Err(_) => {
+                        reset(&mut self.quic, id);
+                        false
+                    }
+                });
         }
         let mut out = [0; MTU];
         loop {
@@ -313,15 +511,26 @@ fn retry_id(key: &hmac::Key, addr: SocketAddr, epoch: u64, original: &[u8]) -> [
 
 pub(super) async fn run(
     local: SocketAddr,
+    public_port: Option<u16>,
     cert: &str,
     key: &str,
     hybrid: bool,
+    ech: Option<&crate::node_ech::Material>,
     state: &State,
     total: &Arc<Semaphore>,
     slots: &Arc<Semaphore>,
     ips: &Arc<admission::Limits<IpAddr>>,
 ) -> Result<()> {
-    let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+    let mut ctx = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls())?;
+    ctx.set_early_data_enabled(false);
+    if let Some(e) = ech {
+        ctx.set_ech_keys(&e.keys)?;
+    }
+    if hybrid || ech.is_some() {
+        ctx.set_options(boring::ssl::SslOptions::NO_TICKET);
+        ctx.set_session_cache_mode(boring::ssl::SslSessionCacheMode::OFF);
+    }
+    let mut config = quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, ctx)?;
     config.load_cert_chain_from_pem_file(cert)?;
     config.load_priv_key_from_pem_file(key)?;
     if hybrid {
@@ -360,12 +569,15 @@ pub(super) async fn run(
                 .h3_active
                 .store(true, std::sync::atomic::Ordering::Release);
             crate::relay::socket_buffers(&socket,state.relay_udp_socket_buffer,"h3_listener");
+            crate::website::advertise(public_port.unwrap_or(local.port()));
+            let (web_tx,mut web_rx)=mpsc::channel::<web::Complete>(32);
             eprintln!("H3 CONNECT-UDP listening on {local}");
             let reap = Arc::new(tokio::sync::Notify::new());
             // Backlog is allocated lazily. Preserve the old burst allowance,
             // allow four replies per admitted flow on larger hosts.
             let backlog = state.relay_capacity.udp_total.saturating_mul(4).max(512);
             let (down, mut replies) = mpsc::channel::<Reply>(backlog);
+            let uplink = (!state.monitor_devices.is_empty()).then_some(&state.counters.h3_up);
             let mut sampled = None::<Instant>;
             if let Ok(mut cache) = state.counters.paths.lock() {
                 *cache = None;
@@ -406,7 +618,19 @@ pub(super) async fn run(
                         }
                         sampled = Some(now);
                         let mut sums = [0u64; 7];
+                        let (mut ready, mut streams, mut affected) = (0usize, 0usize, 0usize);
                         for peer in peers.values().filter(|p| p.owner.is_some()) {
+                            if !peer.quic.is_closed() && !peer.quic.is_draining() {
+                                ready += 1;
+                                streams += peer.flows.iter().filter(|(id, tx)| {
+                                    !tx.is_closed() && !peer.responses.contains_key(*id)
+                                }).count();
+                                if peer.ingress_full != 0 || peer.egress_full != 0
+                                    || peer.too_large != 0 || peer.datagram_error != 0
+                                    || peer.socket_error != 0 {
+                                    affected += 1;
+                                }
+                            }
                             for p in peer.quic.path_stats().filter(|p| p.active) {
                                 sums[0] += p.sent as u64;
                                 sums[1] += p.lost as u64;
@@ -419,6 +643,7 @@ pub(super) async fn run(
                         }
                         if let Ok(mut cache) = state.counters.paths.try_lock() {
                             *cache = Some((now, serde_json::json!({
+                                "ready":ready, "streams":streams, "affected":affected,
                                 "sent":sums[0], "lost":sums[1], "datagrams":sums[2],
                                 "datagram_lost":sums[3], "pto":sums[4],
                                 "queue_full":sums[5], "socket_errors":sums[6]
@@ -431,8 +656,8 @@ pub(super) async fn run(
                             let before=p.flows.len();
                             p.flows.retain(|id,tx|{
                                 if !tx.is_closed(){return true;}
-                                let _=p.quic.stream_shutdown(*id,quiche::Shutdown::Read,0x10c);
-                                let _=p.quic.stream_shutdown(*id,quiche::Shutdown::Write,0x10c);
+                                p.responses.remove(id);
+                                reset(&mut p.quic, *id);
                                 false
                             });
                             if before!=p.flows.len(){
@@ -442,7 +667,25 @@ pub(super) async fn run(
                         }
                         continue;
                     }
-                    Some(msg)=replies.recv()=>{
+                    Some(msg)=web_rx.recv()=>{
+                        let cid=msg.cid;
+                        if let Some(p)=peers.get_mut(&cid)
+                            && Arc::ptr_eq(&p.nonce,&msg.nonce)
+                            && let Some(page)=p.pages.get_mut(&msg.stream)
+                        {
+                            match msg.result {
+                                Ok(reply)=>page.reply=Some(reply),
+                                Err(_)=>{p.pages.remove(&msg.stream);reset(&mut p.quic,msg.stream);}
+                            }
+                            if p.flush(&socket).is_err(){p.expires=Instant::now();}
+                            p.schedule(&mut timers,cid);
+                        }
+                        continue;
+                    }
+                    Some(mut msg)=replies.recv()=>{
+                        if let Some(packet) = msg.data.as_mut() {
+                            packet.trace.dequeue();
+                        }
                         let cid=msg.cid;
                         if let Some(p)=peers.get_mut(&cid){
                             p.reply(msg);
@@ -469,6 +712,7 @@ pub(super) async fn run(
                                 peers.remove(&cid);
                                 continue;
                             }
+                            p.expire_responses(now);
                             if p.quic.timeout_instant().is_some_and(|t| t<=now) {p.quic.on_timeout();}
                             if p.quic.is_closed() || p.flush(&socket).is_err() {
                                 peers.remove(&cid);
@@ -564,6 +808,7 @@ pub(super) async fn run(
                             scheduled: None,
                             remote,
                             quic,
+                            ech_required: ech.is_some(),
                             http: None,
                             pending: None,
                             retry_send: false,
@@ -572,6 +817,9 @@ pub(super) async fn run(
                             nonce: hex::encode(crate::random()?).into(),
                             owner: None,
                             flows: HashMap::new(),
+                            responses: HashMap::new(),
+                            pages: HashMap::new(),
+                            website_only: false,
                             ingress_full: 0,
                             too_large: 0,
                             egress_full: 0,
@@ -605,7 +853,7 @@ pub(super) async fn run(
                     }
                 }
                 if received && (remote==peer.remote || peer.quic.is_path_validated(local,remote).unwrap_or(false))
-                    && peer.process(&settings, id, &down, &reap).is_err()
+                    && peer.process(&settings, id, &down, &web_tx, &reap, uplink).is_err()
                 {
                     let _ = peer.quic.close(true, 0x102, b"");
                 }
@@ -619,6 +867,7 @@ pub(super) async fn run(
                 }
             }
         }.await;
+        crate::website::advertise(0);
         state
             .h3_active
             .store(false, std::sync::atomic::Ordering::Release);
@@ -739,5 +988,30 @@ impl ListenerBuffer {
         crate::diagnostic::event(format!(
             "INFO stage=h3_rcvbuf previous={current} requested={wanted} actual={actual} drops={losses} rc={rc}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_failures_are_local() {
+        assert!(matches!(response_state(Ok(())), Ok(ResponseState::Sent)));
+        assert!(matches!(
+            response_state(Err(h3::Error::StreamBlocked)),
+            Ok(ResponseState::Blocked)
+        ));
+        for error in [
+            quiche::Error::StreamStopped(1),
+            quiche::Error::StreamReset(1),
+            quiche::Error::InvalidStreamState(4),
+        ] {
+            assert!(matches!(
+                response_state(Err(h3::Error::TransportError(error))),
+                Ok(ResponseState::Cancelled)
+            ));
+        }
+        assert!(response_state(Err(h3::Error::ClosedCriticalStream)).is_err());
     }
 }

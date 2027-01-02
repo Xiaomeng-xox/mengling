@@ -162,7 +162,18 @@ while true; do
     7) confirm "确认停止 $unit" && systemctl stop "$unit" ;;
     8) confirm "确认重启 $unit（将断开连接）" && before_start && systemctl restart "$unit" ;;
     9) admin list ;;
-    10) read -r -p '设备 ID: ' id && read -r -p '授权时长（如 24h、30d 或 permanent）: ' ttl && confirm "确认授权 $id ($ttl)" && admin approve "$id" "$ttl" ;;
+    10)
+        read -r -p '设备 ID: ' id || continue
+        read -r -p '1 首次授权或追加（默认）  2 从现在重设  0 返回: ' action || continue
+        case $action in
+          1|'') mode=extend ;;
+          2) mode=reset-expiry ;;
+          *) continue ;;
+        esac
+        read -r -p '授权时长（如 24h、30d 或 permanent）: ' ttl || continue
+        admin preview-grant "$mode" "$id" "$ttl" &&
+          confirm "确认此授权变更（实际按确认时间计算）" &&
+          admin "$mode" "$id" "$ttl" ;;
     11) read -r -p '设备 ID: ' id && confirm "确认撤销 $id" && admin revoke "$id" ;;
     12) admin registration status ;;
     13) confirm '开放注册申请（仍需手动授权）' && admin registration open ;;
@@ -170,10 +181,11 @@ while true; do
     15) admin auth-id ;;
     16) python3 "$helper" rollback "$config" "$bin" ;;
     17) journalctl -u "$unit" -n 100 --no-pager ;;
-    18) printf '%s\n' '原生梦灵入站 / TCP UDP 直出；TLS 1.3；严格双签不变。' '可编辑：ats_enabled, ppl_enabled, routing.dns_enabled, h2, h3_enabled, routing, relay_udp_enabled, relay_ipv6_enabled, relay_capacity, udp_limits。' 'ARM 与连接池自动管理。22 配置服务端路由解析的 DoH ECH；节点入站不支持 ECH。监控默认关闭，需通过菜单 21 单独授权。' ;;
+    18) printf '%s\n' '原生梦灵入站 / TCP UDP 直出；TLS 1.3；严格双签不变。' '可编辑：ats_enabled, ppl_enabled, routing.dns_enabled, h2, h3_enabled, routing, relay_udp_enabled, relay_ipv6_enabled, relay_capacity, udp_limits。' 'ARM 与连接池自动管理。22 配置服务端路由解析的 DoH ECH；34 管理节点入站 ECH。监控默认关闭，需通过菜单 21 单独授权。' ;;
     19) python3 "$helper" marker "$config" "$bin" ;;
     20) confirm '仅在私密终端展示导出节点链接' && admin node-url ;;
     21) python3 "$helper" monitor "$config" "$bin" && before_start && confirm '确认重启以应用当前配置（将断开连接）' && systemctl restart "$unit" ;;
+    34) python3 "$helper" node-ech "$config" "$bin" ;;
     22) python3 "$helper" ech "$config" "$bin" ;;
     23) python3 "$(dirname "$helper")/ml-network.py" ;;
     24) echo 'MengLing 1.0 发布候选 · 项目许可证待确认'
@@ -192,6 +204,78 @@ while true; do
 import os,sys,stat
 
 node,op=sys.argv[1:]
+
+# Only rebuild known fields. Old log files may predate current recording rules.
+labels = {
+    b'stage': set(b"""register_challenge register_verify auth_challenge auth_verify
+        authorization authorization_monitor admission pressure connect connected resolve
+        route fqdn_validate target_connect end_stream bind pmtu socket_buffer udp_limits
+        h2_accept h2_handler_capacity h2_handler_failed h2_handshake h2_handshake_timeout
+        h2_draining h2_drained h2_ready h3_unavailable h3_close tls_accept tls_timeout
+        ALPN carrier tcp udp process_boot process_exit shutdown_drain shutdown_deadline
+        relay_overload relay_growth udp_pps_protection target_read target_write
+        target_write_timeout frame_size frame_padding_budget frame_truncated_header
+        frame_truncated_body frame_h2_read frame_release_capacity h2_upload_read
+        h2_release_capacity target_shutdown h2_download_write h2_download_end""".split()),
+    b'kind': {b'tcp', b'udp', b'dns', b'check', b'status'},
+    b'transport': {b'h2', b'h3'},
+    b'outcome': set(b"""error upload_error download_error authorization_expired
+        authorization_revoked carrier_ended blocked capacity rate_limit device_capacity
+        rejected timeout ok closed""".split()),
+    b'reason': set(b"""timeout shutdown_signal tls_peer_incompatible tls_peer_alert
+        tls_invalid_certificate tls_error h2_reset h2_goaway h2_error io closed
+        dns_policy dns_response dns_mismatch frame_size frame_padding_budget
+        h2_capacity_timeout target_read target_write target_write_timeout other_error""".split()),
+}
+metrics = set(b"""http ms duration_ms up down h2_waits h2_wait_ms h2_pending_wait_ms
+    h2_large_sends h2_gate_waits h2_gate_wait_ms h2_credit_ns h2_gate_ns frame_up frame_down
+    frames_up frames_down batches_down max_batch_frames udp_oversize udp_rate_drops
+    udp_budget_waits udp_budget_recovered udp_send_timeout_drops udp_batch_expired
+    down_delta limit rejected available dropped remaining connections lag_ms""".split())
+
+def export_record(line):
+    parts = line.split()
+    if len(parts) == 2 and parts[0] == b'WARN' and parts[1].startswith(b'critical_log_dropped='):
+        n = parts[1].partition(b'=')[2]
+        if n.isdigit() and len(n) <= 20:
+            return b'WARN critical_log_dropped=' + n
+    if len(parts) < 3 or parts[1] not in (b'INFO', b'WARN', b'ERROR'):
+        return None
+    stamp = parts[0][6:]
+    if not parts[0].startswith(b'ts_ms=') or not stamp.isdigit() or len(stamp) > 16:
+        return None
+    fields = {}
+    for item in parts[2:]:
+        key, sep, value = item.partition(b'=')
+        if not sep or key in fields:
+            continue
+        if key == b'reason':
+            value = value.partition(b':')[0]
+        if key in labels and value in labels[key]:
+            fields[key] = value
+        elif key in metrics and value.isdigit() and len(value) <= 20:
+            fields[key] = value
+    if b'stage' not in fields and b'outcome' not in fields:
+        return None
+    return b' '.join([b'ts_ms='+str(int(stamp)//60000*60000).encode(), parts[1]] + [k+b'='+v for k,v in fields.items()])
+
+def export_log(fd, size):
+    # Bound both the snapshot and each record, including malformed legacy input.
+    if size > 3 * 1024 * 1024:
+        sys.exit('日志文件超过导出上限')
+    with os.fdopen(fd, 'rb', closefd=False) as src:
+        while size:
+            line = src.readline(min(size, 16385))
+            if not line:
+                break
+            size -= len(line)
+            if len(line) > 16384:
+                sys.exit('日志行超过导出上限')
+            if line.endswith(b'\n'):
+                record = export_record(line)
+                if record:
+                    sys.stdout.buffer.write(record + b'\n')
+
 
 try:
     d=os.open(
@@ -248,9 +332,7 @@ for n in (3,2,1,0):
             sys.stdout.buffer.write(
                 ('\n=== '+name+' ===\n').encode()
             )
-            sys.stdout.buffer.write(
-                os.read(fd,st.st_size)
-            )
+            export_log(fd, st.st_size)
     finally:
         os.close(fd)
 
@@ -281,7 +363,7 @@ LOG
         echo '2 实时系统日志'
         echo '3 删除历史文件'
         echo '4 清空全部文件日志'
-        echo '5 导出文件日志'
+        echo '5 导出脱敏文件日志'
         echo '0 返回'
         echo "----------------------------"
         echo '支持在线清理，无需停止节点'
@@ -308,10 +390,10 @@ LOG
             fi
             ;;
           5)
-            out=$(mktemp "/root/ML-${node}-XXXXXX.log") || continue
+            out=$(mktemp "/root/ML-XXXXXX.log") || continue
 
             if logfiles 5 >"$out"; then
-                echo "已导出 $out"
+                echo "已导出 $out（仅保留已知字段，时间取整到分钟，分享前请复核统计信息）"
             else
                 rm -f -- "$out"
             fi

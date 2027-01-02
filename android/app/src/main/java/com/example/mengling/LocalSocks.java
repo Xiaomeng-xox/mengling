@@ -23,20 +23,15 @@ final class LocalSocks implements Closeable {
   }
 
   private final DirectSockets directSockets;
-  private volatile H3Lane h3;
+  private final H3Pool<H3Lane> h3;
   private volatile boolean h3Available;
   private volatile long h3RetryAfter;
-  private int retryLevel;
   private volatile String udpProblem;
   private final java.util.concurrent.atomic.AtomicInteger h3Streams =
       new java.util.concurrent.atomic.AtomicInteger();
   private final java.util.concurrent.atomic.AtomicInteger h2Streams =
       new java.util.concurrent.atomic.AtomicInteger();
   private final AtomicBoolean trial = new AtomicBoolean();
-
-  static long retrySeconds(int level) {
-    return Math.min(300L, 15L << Math.min(5, Math.max(0, level)));
-  }
 
   // Budget the first QUIC exchange separately from the TCP connect timeout.
   static int startupMillis(long responseMs, int connectSeconds, int udpSeconds) {
@@ -52,10 +47,23 @@ final class LocalSocks implements Closeable {
 
   private String activeTransport() {
     int a = h3Streams.get(), b = h2Streams.get();
-    if (a == 0 && b == 0) return "";
-    return "\n中转会话  H3 " + a + "  ·  H2 " + b;
+    if (a == 0 && b == 0 && !h3.ready() && !h3.adaptive()) return "";
+    StringBuilder text = new StringBuilder("\n本机 UDP 流 H3 ").append(a).append(" / H2 ").append(b);
+    text.append(h3.scalingLabel());
+    for (H3Pool.Slot<H3Lane> slot : h3.slots())
+      if (slot.lane != null || slot.starts != 0 || slot.faults != 0) text.append(slotLabel(slot));
+    return text.toString();
   }
-  private String h3Binding;
+
+  private static String slotLabel(H3Pool.Slot<H3Lane> slot) {
+    H3Lane lane = slot.lane;
+    String state = lane != null && lane.alive()
+        ? lane.draining() ? "排空" : lane.ready() ? "已绑定" : "连接中"
+        : slot.cooling(System.nanoTime()) ? "退避" : "待命";
+    return "\nQUIC " + slot.number + "  " + state + " · 流及申请 "
+        + (lane == null ? 0 : lane.load()) + " · 启动 " + slot.starts + " · 故障 " + slot.faults;
+  }
+
   private volatile String fallback, handshakeProblem;
   private String reportedMode;
   volatile long controlMs = -1, controlAt;
@@ -67,18 +75,55 @@ final class LocalSocks implements Closeable {
     }
   }
 
-  private synchronized void fallback(String reason, String mode) {
-    if (staleNetwork || closed.get()) return;
-    long retry = retrySeconds(retryLevel);
-    retryLevel = Math.min(5, retryLevel + 1);
-    h3RetryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(retry);
-    Diagnostics.event("udp", "retry_delay", "seconds_" + retry, -1);
+  // Called under the session lock. Only the owning slot may charge a failure.
+  private void laneFailed(H3Pool.Slot<H3Lane> slot, String reason, String mode) {
+    long now = System.nanoTime();
+    H3Lane failed = slot.lane;
+    if (failed == null) slot.fail(now);
+    else if (!h3.fail(failed, now)) return;
+    Diagnostics.event("h3", "slot_" + slot.number, mode, -1);
+    if (h3.hasCandidate() || handshakeProblem != null) return;
+    h3RetryAfter = slot.retryAt;
     h3Available = false;
-    handshakeProblem = null;
     if (fallback == null) stats.fallbackCount.incrementAndGet();
     fallback = reason;
     if (carriers != null) carriers.requireUdp(true);
     reportMode(mode);
+  }
+
+  private void inspectH3() {
+    for (H3Pool.Slot<H3Lane> slot : h3.slots()) inspectSlot(slot);
+  }
+
+  private void inspectSlot(H3Pool.Slot<H3Lane> slot) {
+    H3Lane lane = slot.lane;
+    if (lane == null) return;
+    if (lane.retireIdle(System.nanoTime())) {
+      Diagnostics.event("h3", "retire", "idle", -1);
+      slot.lane = null;
+    } else if (!lane.alive()) {
+      if (lane.unexpectedExit()) laneFailed(slot, "QUIC 连接中断", "h2_quic_closed");
+      else if (lane.startupError() >= 0) startupFailed(lane);
+      else slot.lane = null;
+    }
+  }
+
+  private void startupFailed(H3Lane lane) {
+    H3Pool.Slot<H3Lane> slot = h3.owner(lane);
+    if (slot == null || staleNetwork || closed.get()) return;
+    int cause = lane.startupError();
+    if (cause < 0) return;
+    if (cause == 0) {
+      // Unknown handshake/identity failures must never authorize a downgrade.
+      h3.fail(lane, System.nanoTime());
+      h3RetryAfter = slot.retryAt;
+      h3Available = false;
+      fallback = null;
+      handshakeProblem = "H3 握手或校验失败 · 未自动回退";
+      reportMode("h3_handshake_failed");
+    } else if (cause == 1) laneFailed(slot, "QUIC 无响应", "h2_no_quic_reply");
+    else if (cause == 2) laneFailed(slot, "H3 初始化失败", "h2_native_init");
+    else laneFailed(slot, "H3 数据报协商超时", "h2_settings_timeout");
   }
 
   boolean onFallback() {
@@ -99,6 +144,7 @@ final class LocalSocks implements Closeable {
     if (bytes <= 0) return;
     long now = android.os.SystemClock.elapsedRealtime();
     if (quic) {
+      h3.recordPayload(bytes);
       if (now > h3PayloadAt) h3PayloadAt = now;
     } else if (now > h2PayloadAt) {
       h2PayloadAt = now;
@@ -130,6 +176,7 @@ final class LocalSocks implements Closeable {
     if (settings.h2Udp) return "UDP · 已手动指定 H2";
     String problem = handshakeProblem, reason = fallback;
     if (problem != null) return problem;
+    if (drainingOnly()) return "H3 正在排空 · 新 UDP 会话使用 H2";
     if (h3Ready()) return h3Streams.get() > 0
         ? "H3 正在中转 UDP · 认证与 TCP 使用 H2" : "H3 通道就绪 · 暂无 H3 会话";
     if (reason != null) {
@@ -141,36 +188,44 @@ final class LocalSocks implements Closeable {
           : h3Available ? " · 等待新流重试" : "";
       return reason + "，" + state + recovery;
     }
-    H3Lane lane = h3;
-    return lane != null && lane.alive() ? "H3 正在连接" : "H3 待命 · 按需连接";
+    return h3.live() > 0 ? "H3 正在连接" : "H3 待命 · 按需连接";
+  }
+
+  private boolean drainingOnly() {
+    return !h3.hasCandidate() && h3.live() > 0;
   }
 
   boolean useH2Udp() {
-    return settings.h2Udp || !h3Available;
+    return settings.h2Udp || (handshakeProblem == null && (!h3Available || drainingOnly()));
   }
 
   boolean udpReady() {
-    return udpProblem == null && (useH2Udp() ? carriers != null && carriers.udpReady() : h3Ready());
+    return udpProblem == null && handshakeProblem == null && (useH2Udp() ? carriers != null && carriers.udpReady() : h3Ready());
   }
 
   private volatile boolean staleNetwork;
 
+  boolean networkCurrent() {
+    return !closed.get() && !staleNetwork;
+  }
+
   void networkInvalidated() {
     staleNetwork = true;
-    H3Lane previous = h3;
-    if (previous != null) previous.close();
+    h3.closeAll();
     invalidateDirect();
   }
 
   private boolean h3Hybrid;
+  private byte[] h3Ech;
+
+  void setH3Ech(byte[] config) { h3Ech = config; }
 
   void requireH3Hybrid(boolean required) {
     h3Hybrid = required;
   }
 
   boolean h3Ready() {
-    H3Lane l = h3;
-    return l != null && l.ready();
+    return h3.ready();
   }
 
   private static byte[] verifiedLeaf(javax.net.ssl.SSLSocket socket) throws Exception {
@@ -180,66 +235,89 @@ final class LocalSocks implements Closeable {
     return leaf.getEncoded();
   }
 
-  private synchronized void refreshH3(boolean available, String binding) throws Exception {
-    h3Binding = available ? binding : null;
-    if (h3 != null && h3.alive()) {
-      try {
-        if (!available || !h3.boundTo(verifiedLeaf(auth.h3Carrier()))) h3.close();
-      } catch (Exception e) {
-        h3.close();
-        throw e;
-      }
+  private void verifySlot(H3Pool.Slot<H3Lane> slot, byte[] leaf) {
+    if (slot == null || slot.lane == null) return;
+    if (!slot.lane.boundTo(leaf)) {
+      slot.lane.close();
+      slot.lane = null;
     }
-    h3Available = available;
   }
 
-  // 用已认证连接的证书核对 H3 通道，证书改变后重建。
+  private void refreshH3(boolean available, String binding, Socket carrier, boolean grow) throws Exception {
+    if (!available) {
+      h3.reset();
+      h3Available = false;
+      return;
+    }
+    if (h3.live() > 0) {
+      byte[] leaf = verifiedLeaf(auth.h3Carrier());
+      for (H3Pool.Slot<H3Lane> slot : h3.slots()) verifySlot(slot, leaf);
+    }
+    h3.offer(binding, carrier, System.nanoTime(), grow && !budget.constrained);
+    h3Available = h3RetryAfter == 0;
+  }
+
   private synchronized H3Lane sharedH3() throws Exception {
     if (closed.get() || staleNetwork || !h3Available || directSockets == null)
       throw new IOException("h3_transport_unavailable");
+    inspectH3();
+    if (!h3Available) throw new IOException("h3_retry_delay");
     javax.net.ssl.SSLSocket socket = auth.h3Carrier();
     byte[] leaf = verifiedLeaf(socket);
-    if (h3 != null && h3.alive()) {
-      if (h3.boundTo(leaf)) return h3;
-      h3.close();
+    for (H3Pool.Slot<H3Lane> slot : h3.slots()) verifySlot(slot, leaf);
+    long now = System.nanoTime();
+    H3Pool.Slot<H3Lane> slot = h3.select(socket, now);
+    if (slot == null) {
+      // During recovery keep the permitted H2 path until a new grant can be requested.
+      if (fallback != null && handshakeProblem == null) h3Available = false;
+      throw new IOException("h3_binding_refresh");
+    }
+    if (slot.lane != null) return slot.lane;
+    if (budget.constrained && h3.ready()) {
+      H3Lane existing = h3.alternate(null);
+      if (existing != null) return existing;
     }
     java.net.URI uri = new java.net.URI(origin);
     String name = uri.getHost();
     if (name == null || uri.getUserInfo() != null) throw new IOException("h3_origin");
     if (name.startsWith("[")) name = name.substring(1, name.length() - 1);
-    String binding = h3Binding;
+    String binding = h3.take(socket, now);
     if (binding == null) throw new IOException("h3_binding_refresh");
     H3Lane.Transport t;
     try {
       t = directSockets.quic(new InetSocketAddress(socket.getInetAddress(), socket.getPort()));
     } catch (IOException | SecurityException | UnsupportedOperationException e) {
       if (e instanceof javax.net.ssl.SSLException) throw e;
-      fallback("H3 套接字初始化失败", "h2_socket_init");
+      laneFailed(slot, "H3 套接字初始化失败", "h2_socket_init");
+      H3Lane alternate = h3.alternate(null);
+      if (alternate != null) return alternate;
       throw new IOException("h3_socket_init", e);
     }
     try {
-      h3 =
+      slot.started(
           new H3Lane(
               t,
               name,
               uri.getRawAuthority(),
               leaf,
-              h3Hybrid,
+              h3Hybrid, h3Ech,
               startupMillis(controlMs, settings.connect, settings.udpNew),
               Math.min(settings.connect * 1000, (int) TimeUnit.NANOSECONDS.toMillis(openingAge()) - 3000),
               udpWriterPool,
-              binding);
-      h3Binding = null;
+              binding));
     } catch (Exception error) {
-      fallback("H3 初始化失败", "h2_native_init");
       try { t.close(); } catch (IOException ignored) {}
+      if (error instanceof javax.net.ssl.SSLException) throw error;
+      laneFailed(slot, "H3 初始化失败", "h2_native_init");
+      H3Lane alternate = h3.alternate(null);
+      if (alternate != null) return alternate;
       throw error;
     }
-    if (staleNetwork) {
-      h3.close();
+    if (staleNetwork || closed.get()) {
+      slot.lane.close();
       throw new IOException("network_changed");
     }
-    return h3;
+    return slot.lane;
   }
 
   private volatile String remoteSpec = "";
@@ -271,6 +349,13 @@ final class LocalSocks implements Closeable {
 
   void sampleBudget(int tracked) {
     budget.sample(resourceSlots.total(), tracked, udpQueueBudget.used());
+    if (h3.adaptive()) {
+      int active = h3.live();
+      int writers = Math.max(0, udpWriterPool.getMaximumPoolSize() - udpWriterPool.getActiveCount());
+      int sockets = Math.max(0, budget.transport - tracked);
+      int spare = Math.min(Math.min(writers, sockets), budget.quicSpare);
+      h3.capacity(Math.min(flowCapacity, active + spare));
+    }
     boolean pressure = budget.work < budget.maximum * 3 / 4 || budget.constrained;
     if (pressure != trimming) {
       trimming = pressure;
@@ -548,6 +633,8 @@ final class LocalSocks implements Closeable {
     tcpCapacity = VpnSettings.effectiveLimit(cfg.max, ceiling);
     assocCapacity = VpnSettings.effectiveLimit(cfg.udpAssoc, ceiling);
     flowCapacity = VpnSettings.effectiveLimit(cfg.udpFlow, ceiling);
+    h3 = new H3Pool<>(cfg.dualH3 && cfg.udpRelay && !cfg.h2Udp && flowCapacity >= 2,
+        cfg.adaptiveH3);
     resourceSlots = new ResourceSlots(budget, tcpCapacity, assocCapacity, flowCapacity);
     tcpSlots = resourceSlots.slot(ResourceSlots.TCP);
     udpSlots = resourceSlots.slot(ResourceSlots.ASSOC);
@@ -1218,8 +1305,7 @@ final class LocalSocks implements Closeable {
   private synchronized void suspendUdp(String issue) {
     udpProblem = issue;
     h3Available = false;
-    h3Binding = null;
-    if (h3 != null) h3.close();
+    h3.reset();
     if (carriers != null) carriers.requireUdp(false);
     reportMode("udp_capability_rejected");
   }
@@ -1237,7 +1323,7 @@ final class LocalSocks implements Closeable {
     long statusStart = FlowStats.authorizationNow();
     try {
       r = c.execute();
-      if (carriers != null && (r.code() == 429 || r.code() == 503)) carriers.serverPressure(true);
+      if (carriers != null) carriers.admission(r, "status");
       if (r.code() != 200 || r.protocol() != Protocol.HTTP_2 || r.body() == null) {
         Diagnostics.event("relay", "status", "http_" + r.code(), -1);
         if (r.code() == 403 || r.code() == 404 || r.code() == 401)
@@ -1250,13 +1336,11 @@ final class LocalSocks implements Closeable {
         Diagnostics.event("dns", "strict", "upgrade_required", -1);
         throw new RelayDenied("dns_transport_mismatch");
       }
-      if (carriers != null)
-        carriers.serverPressure(
-            !info.optBoolean("pool_growth_allowed", true)
-                || "true".equals(info.optString("relay_overload"))
-                || "true".equals(info.optString("relay_growth_blocked")));
+      boolean pressure = !info.optBoolean("pool_growth_allowed", true)
+          || "true".equals(info.optString("relay_overload"))
+          || "true".equals(info.optString("relay_growth_blocked"));
+      if (carriers != null) carriers.serverPressure(pressure);
       if (closed.get() || staleNetwork) throw new IOException("status_stale");
-      stats.quotas(info.optJSONArray("quotas"));
       stats.authorization(info.optString("auth_remaining_seconds"), statusStart);
       if (stats.authorizationDeadline == Long.MIN_VALUE)
         throw new IOException("authorization_expiry_missing");
@@ -1311,7 +1395,10 @@ final class LocalSocks implements Closeable {
         boolean nativeMissing = !settings.h2Udp && available && !H3Lane.supported();
         available = available && !settings.h2Udp && !nativeMissing;
         synchronized (LocalSocks.this) {
-          if (settings.h2Udp || !available) {
+          if (available) inspectH3();
+          if (!settings.h2Udp && !available && handshakeProblem != null) {
+            reportMode("h3_handshake_failed");
+          } else if (settings.h2Udp || !available) {
             h3RetryAfter = 0;
             handshakeProblem = null;
             if (!settings.h2Udp && fallback == null) stats.fallbackCount.incrementAndGet();
@@ -1319,17 +1406,15 @@ final class LocalSocks implements Closeable {
                 ? "本机无法加载 H3 库" : "服务端未提供 H3";
             reportMode(settings.h2Udp ? "h2_forced" : nativeMissing
                 ? "h2_abi_fallback" : "h2_server_fallback");
-          } else if (h3RetryAfter != 0 && System.nanoTime() - h3RetryAfter < 0) {
-            available = false;
-          } else {
+          } else if (h3RetryAfter == 0 || System.nanoTime() - h3RetryAfter >= 0) {
             h3RetryAfter = 0;
             if (!h3Ready() && handshakeProblem == null)
               reportMode(fallback == null ? "h3_available" : "h3_retry_pending");
           }
           try {
-            refreshH3(available, binding);
+            refreshH3(available, binding, c.request().tag(Socket.class), !pressure);
             udpProblem = null;
-            if (carriers != null) carriers.requireUdp(!available || fallback != null);
+            if (carriers != null) carriers.requireUdp(useH2Udp() || fallback != null);
           } catch (Exception invalidBinding) {
             suspendUdp("H3 身份绑定无法确认 · 暂停 UDP 中转");
           }
@@ -1342,10 +1427,20 @@ final class LocalSocks implements Closeable {
       directPermitUntil = snapshot == null ? 0 : statusStart + TimeUnit.SECONDS.toNanos(6);
       controlMs = TimeUnit.NANOSECONDS.toMillis(FlowStats.authorizationNow() - statusStart);
       controlAt = android.os.SystemClock.elapsedRealtime();
+      stats.quotas(info.optJSONArray("quotas"));
+      stats.statusAt = TimeUnit.NANOSECONDS.toMillis(statusStart);
       statusOk = true;
       if (snapshot == null) Diagnostics.event("route", "direct_policy", "unavailable", -1);
     } finally {
-      if (!statusOk) invalidateDirect();
+      if (!statusOk) {
+        if (settings.adaptiveH3) {
+          synchronized (LocalSocks.this) {
+            h3.offer(null, null, 0, false);
+          }
+        }
+        stats.statusAt = controlAt = 0;
+        invalidateDirect();
+      }
       try {
         if (r != null) r.close();
       } finally {
@@ -1685,17 +1780,23 @@ final class LocalSocks implements Closeable {
       int port,
       String boundName)
       throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.connect);
     AuthClient previous = null;
     for (int attempt = 0; attempt < 2; attempt++) {
       RelayCarriers.Lease lease = null;
       try {
-        if (carriers != null) lease = carriers.acquireData(previous);
+        if (carriers != null) lease = carriers.acquireData(previous, deadline);
         previous = lease == null ? auth : lease.client;
-        tcpOnLane(socket, input, output, host, port, boundName, previous, lease);
+        tcpOnLane(socket, input, output, host, port, boundName, previous, lease, deadline);
         return;
       } catch (IOException e) {
+        if ("relay_carrier_draining".equals(e.getMessage())
+            || (carriers != null && lease == null && e instanceof SocketTimeoutException)) {
+          if (!closed.get() && !socket.isClosed()) reply(output, 5, 0);
+          throw e;
+        }
         if (!(e instanceof RetryOpen) && !"relay_carrier_changed".equals(e.getMessage())) throw e;
-        if (closed.get() || socket.isClosed() || attempt == 1) {
+        if (closed.get() || socket.isClosed() || attempt == 1 || deadline - System.nanoTime() <= 0) {
           if (!closed.get() && !socket.isClosed()) reply(output, 5, 0);
           throw e;
         }
@@ -1703,7 +1804,12 @@ final class LocalSocks implements Closeable {
       } finally {
         if (lease != null) lease.close();
       }
-      Thread.sleep(100 + java.util.concurrent.ThreadLocalRandom.current().nextInt(100));
+      long pause = TimeUnit.MILLISECONDS.toNanos(ThreadLocalRandom.current().nextInt(100, 200));
+      if (deadline - System.nanoTime() <= pause) {
+        reply(output, 5, 0);
+        throw new SocketTimeoutException("tcp_open_timeout");
+      }
+      TimeUnit.NANOSECONDS.sleep(pause);
     }
   }
 
@@ -1742,7 +1848,8 @@ final class LocalSocks implements Closeable {
       final int port,
       String boundName,
       final AuthClient lane,
-      final RelayCarriers.Lease lease)
+      final RelayCarriers.Lease lease,
+      long deadline)
       throws Exception {
     final RelayFrame.Open frameOpen =
         boundName == null
@@ -1751,10 +1858,8 @@ final class LocalSocks implements Closeable {
     final byte[] key = frameOpen.key;
     final java.util.concurrent.atomic.AtomicLong lastUpload =
         new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
-    final CountDownLatch opened = new CountDownLatch(1);
-    final AtomicBoolean accepted = new AtomicBoolean(),
-        ending = new AtomicBoolean(),
-        paddingEnabled = new AtomicBoolean();
+    final TcpOpen open = new TcpOpen(deadline);
+    final AtomicBoolean ending = new AtomicBoolean(), paddingEnabled = new AtomicBoolean();
     final java.util.concurrent.atomic.AtomicReference<Call> ref =
         new java.util.concurrent.atomic.AtomicReference<Call>();
     final java.util.concurrent.atomic.AtomicReference<FutureTask<Void>> worker =
@@ -1780,11 +1885,12 @@ final class LocalSocks implements Closeable {
                     new Runnable() {
                       public void run() {
                         try {
-                          if (!opened.await(20, TimeUnit.SECONDS) || !accepted.get()) return;
+                          if (!open.awaitUpload() || ending.get()) return;
                           RelayFrame.Writer frames =
                               new RelayFrame.Writer(key, false, RelayFrame.TCP_MAX);
                           RelayAts ats = new RelayAts(settings.ats);
                           byte[] b = new byte[RelayFrame.TCP_MAX];
+                          boolean pendingFlush = false;
                           int n;
                           Routing.TcpPrefix prefix = new Routing.TcpPrefix();
                           Routing.NameHint hint = settings.sniffing ? new Routing.NameHint() : null;
@@ -1818,7 +1924,9 @@ final class LocalSocks implements Closeable {
                                   overhead =
                                       frames.write(
                                           sink, b, n, !paddingEnabled.get() || ats.paddingBusy());
-                                  sink.flush();
+                                  pendingFlush = ats.canPairTcp(n, pendingFlush, paceUp.paced())
+                                      && input.available() >= RelayFrame.TCP_MAX;
+                                  if (!pendingFlush) sink.flush();
                                 } finally {
                                   if (healthWrite != null)
                                     healthWrite.end(
@@ -1835,6 +1943,7 @@ final class LocalSocks implements Closeable {
                                 lastUpload.set(System.nanoTime());
                               }
                             }
+                            if (pendingFlush && !ending.get() && !closed.get()) sink.flush();
                           } finally {
                             ats.logSummary(false);
                           }
@@ -1875,21 +1984,23 @@ final class LocalSocks implements Closeable {
     String serverFlow = "unknown";
     boolean replyAttempted = false, retrying = false;
     try {
-      final Call opening = c;
+      long remaining = deadline - System.nanoTime();
+      if (remaining <= 0) throw new SocketTimeoutException("tcp_open_timeout");
       openTimeout =
           handshakeTimer.schedule(
               new Runnable() {
                 public void run() {
-                  opening.cancel();
+                  if (open.expire()) c.cancel();
                 }
               },
-              settings.connect,
-              TimeUnit.SECONDS);
+              remaining,
+              TimeUnit.NANOSECONDS);
       r = c.execute();
-      openTimeout.cancel(false);
+      if (deadline - System.nanoTime() <= 0) throw new SocketTimeoutException("tcp_open_timeout");
+      if (closed.get() || staleNetwork || c.isCanceled()) throw new InterruptedIOException("relay_cancelled");
       // 429/503 mean server capacity/overload, not a broken carrier. Do not amplify admission
       // pressure by replaying the open.
-      if (carriers != null && (r.code() == 429 || r.code() == 503)) carriers.serverPressure(true);
+      if (carriers != null) carriers.admission(r, "tcp");
       if (r.code() == 409) throw new RetryOpen(new IOException("tcp_http_409"));
       if (r.code() != 200 || r.protocol() != Protocol.HTTP_2 || r.body() == null) {
         replyAttempted = true;
@@ -1909,15 +2020,17 @@ final class LocalSocks implements Closeable {
       Diagnostics.event("relay", "ppl_tcp", paddingEnabled.get() ? "on" : "off", -1);
       String trace = r.header("x-ml-flow");
       if (trace != null && trace.matches("[0-9]{1,20}")) serverFlow = trace;
+      socket.setSoTimeout(0);
+      if (!open.claim()) throw new SocketTimeoutException("tcp_open_timeout");
+      openTimeout.cancel(false);
+      if (closed.get() || staleNetwork || c.isCanceled()) throw new InterruptedIOException("relay_cancelled");
+      replyAttempted = true;
+      reply(output, 0, 0);
+      open.startUpload();
       Diagnostics.event(
           "relay", "tcp_open", "ok_flow_" + serverFlow, (System.nanoTime() - begin) / 1000000L);
       stats.record("TCP", host, port, "服务端已接受", "中转成功");
       stats.forward.incrementAndGet();
-      socket.setSoTimeout(0);
-      replyAttempted = true;
-      reply(output, 0, 0);
-      accepted.set(true);
-      opened.countDown();
       DataInputStream down = new DataInputStream(r.body().byteStream());
       byte[] b = new byte[RelayFrame.TCP_MAX];
       int n;
@@ -1968,7 +2081,9 @@ final class LocalSocks implements Closeable {
       if (!closed.get())
         Diagnostics.failure(
             "relay", "tcp_flow_" + serverFlow, e, (System.nanoTime() - begin) / 1000000L);
-      if (!replyAttempted && !accepted.get() && !closed.get() && e instanceof IOException) {
+      if (!replyAttempted && !closed.get() && !staleNetwork && !socket.isClosed()
+          && e instanceof IOException && (!(e instanceof InterruptedIOException)
+              || e instanceof SocketTimeoutException)) {
         retrying = true;
         throw new RetryOpen(e);
       }
@@ -1977,11 +2092,11 @@ final class LocalSocks implements Closeable {
       throw e;
     } finally {
       ending.set(true);
+      open.abortUpload();
       if (openTimeout != null) openTimeout.cancel(false);
       try {
         if (r != null) r.close();
       } finally {
-        opened.countDown();
         cancelCall(c);
         calls.remove(c);
         lane.clearRelayTrace();
@@ -2108,9 +2223,8 @@ final class LocalSocks implements Closeable {
                             || "dns_retry_http".equals(reason)
                             || first instanceof EOFException
                             || first instanceof SocketTimeoutException
-                            || "ConnectionShutdownException"
-                                .equals(first.getClass().getSimpleName()))) throw first;
-                    // A replaced connection can be retried immediately. Respect server pressure.
+                            || first instanceof okhttp3.internal.http2.ConnectionShutdownException)) throw first;
+                    // 409 等待载体重新认证。过载响应直接交给调用方，避免重复施压。
                     if ("dns_retry_http".equals(reason))
                       Thread.sleep(150 + java.util.concurrent.ThreadLocalRandom.current().nextInt(100));
                     if (closed.get() || staleNetwork) throw new IOException("dns_closed");
@@ -2200,11 +2314,10 @@ final class LocalSocks implements Closeable {
                   allowSystem));
       r = c.execute();
       responseAt = System.nanoTime();
-      if (carriers != null && (r.code() == 429 || r.code() == 503)) carriers.serverPressure(true);
+      if (carriers != null) carriers.admission(r, "dns");
       if (r.code() != 200 || r.protocol() != Protocol.HTTP_2 || r.body() == null) {
         Diagnostics.event("dns", "relay_response", "http_" + r.code(), -1);
-        throw new IOException(
-            r.code() == 409 || r.code() == 429 || r.code() == 503 ? "dns_retry_http" : "dns_http");
+        throw new IOException(dnsHttpFailure(r.code()));
       }
       if (!"application/dns-message".equalsIgnoreCase(r.header("Content-Type")))
         throw new IOException("dns_media_type");
@@ -2233,7 +2346,9 @@ final class LocalSocks implements Closeable {
           "DNS",
           name,
           53,
-          "system".equals(mode) ? "VPS 系统 DNS" : "VPS 加密 DNS · RCODE " + (b[3] & 15),
+          ("error".equals(mode) ? "VPS DNS 请求失败"
+              : "system".equals(mode) ? "VPS 系统 DNS" : "VPS 加密 DNS")
+              + " · RCODE " + (b[3] & 15),
           "DNS");
       return b;
     } finally {
@@ -2278,12 +2393,16 @@ final class LocalSocks implements Closeable {
         Diagnostics.event("dns", "query", "rcode_" + code, (System.nanoTime() - begin) / 1000000L);
       if (code == 0) stats.dnsOk.incrementAndGet();
       else stats.dnsFail.incrementAndGet();
-      stats.dns = "TCP RCODE " + code;
-      stats.dnsMs.set((System.nanoTime() - begin) / 1000000L);
+      stats.dnsResult("TCP RCODE " + code, (System.nanoTime() - begin) / 1000000L);
       out.writeShort(result.length);
       out.write(result);
       out.flush();
     }
+  }
+
+  static String dnsHttpFailure(int code) {
+    if (code == 409) return "dns_retry_http";
+    return code == 429 || code == 503 ? "dns_overloaded" : "dns_http";
   }
 
   private static int dnsErrorCode(Exception e) {
@@ -2294,7 +2413,7 @@ final class LocalSocks implements Closeable {
   }
 
   private void sendDns(DatagramSocket socket, byte[] header, int port, byte[] result) {
-    if (closed.get() || socket.isClosed()) return;
+    if (closed.get() || staleNetwork || socket.isClosed()) return;
     byte[] response = Arrays.copyOf(header, header.length + result.length);
     System.arraycopy(result, 0, response, header.length, result.length);
     try {
@@ -2352,7 +2471,7 @@ final class LocalSocks implements Closeable {
           Iterator<Map.Entry<String, UdpFlow>> it = flows.entrySet().iterator();
           while (it.hasNext()) {
             UdpFlow f = it.next().getValue();
-            if (f.done.get() || f.stopped.get() || f.idle()) {
+            if (f.expired()) {
               f.close();
               it.remove();
             }
@@ -2447,8 +2566,7 @@ final class LocalSocks implements Closeable {
                             (System.nanoTime() - begin) / 1000000L);
                       if (code == 0) stats.dnsOk.incrementAndGet();
                       else stats.dnsFail.incrementAndGet();
-                      stats.dns = "RCODE " + code;
-                      stats.dnsMs.set((System.nanoTime() - begin) / 1000000L);
+                      stats.dnsResult("RCODE " + code, (System.nanoTime() - begin) / 1000000L);
                     } finally {
                       pendingDns.decrementAndGet();
                       dnsQuerySlots.release();
@@ -2476,7 +2594,7 @@ final class LocalSocks implements Closeable {
         }
         String target = domain ? "fqdn:" + ascii(addr) + ":" + port : endpoint(host, port);
         UdpFlow f = flows.get(target);
-        if (f != null && (f.done.get() || f.stopped.get() || f.idle())) {
+        if (f != null && f.expired()) {
           f.close();
           flows.remove(target);
           f = null;
@@ -2576,6 +2694,22 @@ final class LocalSocks implements Closeable {
     private long routeGeneration;
     private final Semaphore h3Signal = new Semaphore(0);
     private volatile int h3State;
+    private volatile H3Lane openingLane;
+    private H3Lane reservedLane;
+
+    // Pin the selected lane until the target grant has become a stream or failed.
+    private void reserveLane(H3Lane lane) {
+      releaseReservation();
+      lane.beginGrant();
+      reservedLane = lane;
+    }
+
+    private void releaseReservation() {
+      if (reservedLane == null) return;
+      reservedLane.endGrant();
+      reservedLane = null;
+    }
+    private Socket grantCarrier;
     private volatile UdpPending inbound;
     private volatile boolean waitingForSpace;
 
@@ -2588,7 +2722,21 @@ final class LocalSocks implements Closeable {
       if (h3Signal.availablePermits() == 0) h3Signal.release();
     }
 
+    private CapsuleReader capsules;
+
+    public boolean cancelled() {
+      return stopped.get() || closed.get() || staleNetwork
+          || (grantCarrier != null && (!auth.ownsCarrier(grantCarrier) || !stats.authorizedNow()));
+    }
+
+    public boolean onCapsule(byte[] data) {
+      if (h3State != 1) return false;
+      if (capsules == null) capsules = new CapsuleReader();
+      return capsules.feed(data, this);
+    }
+
     public void onState(int state) {
+      if (h3State < 0) return;
       h3State = state;
       signalH3();
     }
@@ -2605,7 +2753,7 @@ final class LocalSocks implements Closeable {
 
     // 先通过 H2 领取票据，再由 H3Lane 建立 UDP 流。
     private void runH3(RelayFrame.Open frame, H3Lane lane, String nonce) throws Exception {
-      if (stopped.get() || closed.get()) return;
+      if (cancelled()) return;
       Call request =
           track(
               auth.relayCall(
@@ -2620,27 +2768,45 @@ final class LocalSocks implements Closeable {
       request.timeout().timeout(settings.connect, TimeUnit.SECONDS);
       long id = -1;
       UdpPending q =
-          UdpPending.h3Inbound(256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500));
+          UdpPending.h3Inbound(256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500), stats);
       inbound = q;
+      long started = System.nanoTime();
+      long deadline = started + TimeUnit.SECONDS.toNanos(settings.connect);
       try {
         try (Response response = request.execute()) {
+          if (carriers != null) carriers.admission(response, "udp");
           if (response.code() != 200 || response.protocol() != Protocol.HTTP_2)
             throw new IOException("h3_grant_http_" + response.code());
-          id =
-              lane.open(
-                  grantHeader(response, "x-ml-ticket"), grantHeader(response, "x-ml-path"), this);
+          // 一次性票据只用于签发它的控制连接。已建立流由服务端继续核验。
+          grantCarrier = request.request().tag(Socket.class);
+          if (grantCarrier == null) throw new IOException("h3_control_unavailable");
+          openingLane = lane;
+          try {
+            if (cancelled() || h3.owner(lane) == null) throw new IOException("h3_open_cancelled");
+            id = lane.open(
+                grantHeader(response, "x-ml-ticket"), grantHeader(response, "x-ml-path"), this,
+                started + TimeUnit.SECONDS.toNanos(Math.min(8, settings.connect)));
+          } finally {
+            openingLane = null;
+          }
         } finally {
+          releaseReservation();
           calls.remove(request);
           call = null;
         }
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(settings.connect);
         while (!stopped.get() && !closed.get() && h3State == 0) {
           long left = deadline - System.nanoTime();
           if (left <= 0) throw new IOException("h3_connect_timeout");
           h3Signal.tryAcquire(left, TimeUnit.NANOSECONDS);
         }
         if (stopped.get() || closed.get()) return;
+        if (deadline - System.nanoTime() <= 0) throw new IOException("h3_connect_timeout");
         if (h3State != 1) throw new IOException("h3_connect_denied");
+        if (cancelled() || h3.owner(lane) == null) throw new IOException("h3_open_cancelled");
+        synchronized (LocalSocks.this) {
+          h3.confirmed(lane);
+        }
+        grantCarrier = null;
         accepted.set(true);
         opened.countDown();
         stats.forward.incrementAndGet();
@@ -2654,11 +2820,17 @@ final class LocalSocks implements Closeable {
         UdpPending.Entry first = null;
         while (!stopped.get() && !closed.get() && h3State == 1 && !idle()) {
           int n = 0;
+          if (first != null && pending.remaining(first) <= 0) {
+            lane.cancelWrite(id);
+            waitingForSpace = false;
+            pending.droppedExpired(first.data.length);
+            first = null;
+          }
           if (first == null && !waitingForSpace) {
             first = pending.pollEntry(0, TimeUnit.NANOSECONDS);
             if (first != null
                 && !paceUp.acquire(first.data.length, pending.remaining(first), closed, stopped)) {
-              pending.droppedExpired();
+              pending.droppedExpired(first.data.length);
               first = null;
             }
           }
@@ -2666,7 +2838,8 @@ final class LocalSocks implements Closeable {
           if (first != null && !waitingForSpace) {
             synchronized (lane) {
               if (pending.remaining(first) <= 0) {
-                pending.droppedExpired();
+                lane.cancelWrite(id);
+                pending.droppedExpired(first.data.length);
                 first = null;
               } else {
                 int limit = Math.min(batch.length, lane.writableSlots(id));
@@ -2684,6 +2857,7 @@ final class LocalSocks implements Closeable {
               }
             }
           }
+          if ((mask & 0xffff) != 0) last.set(System.nanoTime());
           for (int i = 0; i < n; i++) {
             int size = batch[i].length;
             batch[i] = null;
@@ -2705,7 +2879,7 @@ final class LocalSocks implements Closeable {
             int size = data.data.length;
             if (!paceDown.acquire(size, q.remaining(data), closed, stopped)
                 || q.remaining(data) <= 0) {
-              stats.udpExpired.incrementAndGet();
+              q.droppedExpired(size);
               continue;
             }
             System.arraycopy(data.data, 0, reply, header.length, size);
@@ -2722,20 +2896,26 @@ final class LocalSocks implements Closeable {
             } else if (waitingForSpace) {
               long left = pending.remaining(first);
               if (left > 0) h3Signal.tryAcquire(left, TimeUnit.NANOSECONDS);
-              if (pending.remaining(first) <= 0) {
-                pending.droppedExpired();
-                first = null;
-              }
             }
           }
         }
+      } catch (IOException failure) {
+        if (id >= 0 && h3State == 0 && "h3_connect_timeout".equals(failure.getMessage())
+            && !cancelled()) {
+          synchronized (LocalSocks.this) {
+            H3Pool.Slot<H3Lane> slot = h3.owner(lane);
+            if (slot != null && networkCurrent() && lane.openTimedOut())
+              laneFailed(slot, "H3 连续开流超时", "h2_h3_open_timeout");
+          }
+        }
+        throw failure;
       } finally {
         try {
+          grantCarrier = null;
           if (id >= 0) lane.remove(id);
         } finally {
           inbound = null;
           q.close();
-          stats.udpExpired.addAndGet(q.expiredCount());
         }
       }
     }
@@ -2745,7 +2925,7 @@ final class LocalSocks implements Closeable {
     final String host;
     final byte[] header;
     final UdpPending pending =
-        new UdpPending(128, 256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500));
+        new UdpPending(128, 256 * 1024, udpQueueBudget, TimeUnit.MILLISECONDS.toNanos(500), stats, false);
     // 拥塞反馈只暂停可选填充，不再对上传数据报重复限速。
     private volatile long paddingPausedUntil;
     final java.util.concurrent.atomic.AtomicLong
@@ -2776,7 +2956,7 @@ final class LocalSocks implements Closeable {
     }
 
     boolean offer(byte[] packet, int offset, int length) {
-      if (staleNetwork || stopped.get() || done.get()) return false;
+      if (staleNetwork || closed.get() || stopped.get() || done.get() || h3State < 0) return false;
       if (!pending.offerCopy(
           packet,
           offset,
@@ -2789,9 +2969,17 @@ final class LocalSocks implements Closeable {
         if (!direct && !accepted.get()) openingDrops.incrementAndGet();
         return false;
       }
-      last.set(System.nanoTime());
-      if (viaH3) signalH3();
+      // 排队不代表发送成功，只有实际发送或交付回复才延长映射寿命。
+      // While blocked, the writer already holds its next datagram. A new enqueue
+      // cannot free a native slot. Inbound traffic and cancellation still wake it.
+      if (viaH3 && !waitingForSpace) signalH3();
       return true;
+    }
+
+    boolean expired() {
+      DatagramSocket upstream = directSocket;
+      return done.get() || stopped.get() || h3State < 0
+          || (upstream != null && upstream.isClosed()) || idle();
     }
 
     boolean idle() {
@@ -2802,7 +2990,8 @@ final class LocalSocks implements Closeable {
 
     private boolean sendReply(DatagramPacket packet) throws IOException {
       synchronized (replyGate) {
-        if (stopped.get() || closed.get() || socket.isClosed()) return false;
+        if (stopped.get() || closed.get() || staleNetwork || h3State < 0 || socket.isClosed())
+          return false;
         socket.send(packet);
         last.set(System.nanoTime());
         return true;
@@ -2814,6 +3003,8 @@ final class LocalSocks implements Closeable {
         if (!stopped.compareAndSet(false, true)) return;
       }
       pending.close();
+      H3Lane lane = openingLane;
+      if (lane != null) lane.cancelOpen();
       signalH3();
       opened.countDown();
       Call c = call;
@@ -2925,30 +3116,37 @@ final class LocalSocks implements Closeable {
           H3Lane lane = null;
           String nonce = null;
           try {
-            lane = sharedH3();
-            nonce = lane.awaitBinding();
-          } catch (IOException failure) {
             synchronized (LocalSocks.this) {
-              if (staleNetwork || closed.get() || stopped.get()) throw failure;
-              int cause = lane == null ? 0 : lane.startupError();
-              if (lane != null && lane == h3 && cause != 0) {
-                if (h3Available) {
-                  if (cause == 1) fallback("QUIC 无响应", "h2_no_quic_reply");
-                  else if (cause == 2) fallback("H3 初始化失败", "h2_native_init");
-                  else fallback("H3 数据报协商超时", "h2_settings_timeout");
-                }
-              } else if (lane != null) {
-                if (lane == h3) {
-                  fallback = null;
-                  handshakeProblem = "H3 握手或校验失败 · 未自动回退";
-                  reportMode("h3_handshake_failed");
-                }
-                throw failure;
-              }
-              if (udpProblem != null || fallback == null || h3Available || failure instanceof javax.net.ssl.SSLException)
-                throw failure;
+              lane = sharedH3();
+              reserveLane(lane);
             }
-            viaH3 = false;
+            openingLane = lane;
+            try {
+              nonce = lane.awaitBinding(this);
+            } finally {
+              openingLane = null;
+            }
+          } catch (IOException failure) {
+            H3Lane alternate = null;
+            synchronized (LocalSocks.this) {
+              if (!networkCurrent() || stopped.get() || udpProblem != null
+                  || failure instanceof javax.net.ssl.SSLException) throw failure;
+              if (lane != null) {
+                if (lane.alive() || lane.startupError() < 0) throw failure;
+                startupFailed(lane);
+                if (lane.startupError() == 0 || handshakeProblem != null) throw failure;
+                if (h3Available) alternate = h3.alternate(lane);
+              }
+              releaseReservation();
+              if (alternate != null) reserveLane(alternate);
+              else if (fallback == null || h3Available) throw failure;
+            }
+            // No target grant or stream exists yet. Only retry on an already bound peer.
+            if (alternate == null) viaH3 = false;
+            else {
+              lane = alternate;
+              nonce = lane.awaitBinding(this);
+            }
           } finally {
             if (trialOwner) {
               trial.set(false);
@@ -2957,9 +3155,9 @@ final class LocalSocks implements Closeable {
           }
           if (viaH3) {
             synchronized (LocalSocks.this) {
-              if (lane != h3 || !lane.ready()) throw new IOException("h3_changed");
+              if (!networkCurrent() || h3.owner(lane) == null || !lane.ready() || lane.draining() || !h3Available)
+                throw new IOException("h3_changed");
               handshakeProblem = fallback = null;
-              retryLevel = 0;
               h3RetryAfter = 0;
               if (carriers != null) carriers.requireUdp(false);
               reportMode("h3_connected");
@@ -3008,18 +3206,18 @@ final class LocalSocks implements Closeable {
                                       pending.remaining(first),
                                       closed,
                                       stopped)) {
-                                    pending.droppedExpired();
+                                    pending.droppedExpired(first.data.length);
                                     continue;
                                   }
                                   if (pending.remaining(first) <= 0) {
-                                    pending.droppedExpired();
+                                    pending.droppedExpired(first.data.length);
                                     continue;
                                   }
                                   byte[] p = first.data;
                                   long age = System.nanoTime() - first.queued;
                                   ats.observeQueue(age);
                                   long started = System.nanoTime();
-                                  int count = 0, bytes = 0, overhead = 0, limit = ats.batchLimit();
+                                  int count = 0, bytes = 0, overhead = 0, limit = ats.udpWriteLimit(pending, age);
                                   HealthCounters healthWrite =
                                       HealthCounters.begin(HealthCounters.H2_WRITE);
                                   try {
@@ -3117,8 +3315,7 @@ final class LocalSocks implements Closeable {
                 TimeUnit.SECONDS);
         response = c.execute();
         deadline.cancel(false);
-        if (carriers != null && (response.code() == 429 || response.code() == 503))
-          carriers.serverPressure(true);
+        if (carriers != null) carriers.admission(response, "udp");
         if (response.code() != 200
             || response.protocol() != Protocol.HTTP_2
             || response.body() == null
@@ -3174,6 +3371,7 @@ final class LocalSocks implements Closeable {
           stats.frameDown.addAndGet(frames.overhead);
           if (!paceDown.acquire(n, TimeUnit.MILLISECONDS.toNanos(500), closed, stopped)) {
             stats.udpExpired.incrementAndGet();
+            stats.expiredDownBytes.addAndGet(n);
             continue;
           }
           if (stopped.get() || closed.get() || !sendReply(replyPacket)) break;
@@ -3189,6 +3387,7 @@ final class LocalSocks implements Closeable {
         if (!stopped.get() && !closed.get())
           Diagnostics.failure("relay", "udp_flow_" + serverFlow, e, -1);
       } finally {
+        releaseReservation();
         if (countedH3) h3Streams.decrementAndGet();
         if (countedH2) h2Streams.decrementAndGet();
         close();
@@ -3210,7 +3409,6 @@ final class LocalSocks implements Closeable {
           w.cancel(true);
         }
         long stale = pending.expiredCount();
-        stats.udpExpired.addAndGet(stale);
         long dropped = queueDrops.get(), opening = openingDrops.get();
         Diagnostics.udpSummary(
             serverFlow,
@@ -3253,12 +3451,19 @@ final class LocalSocks implements Closeable {
   private long remoteCpu = -1, remoteWall, remoteUp, remoteDown;
   private final AtomicBoolean sampling = new AtomicBoolean();
 
+  private static String counter(org.json.JSONObject obj, String name) {
+    long value = obj.optLong(name, -1);
+    return value < 0 ? "—" : Long.toString(value);
+  }
+
   private static String flag(org.json.JSONObject obj, String name) throws Exception {
     return obj.getBoolean(name) ? "开" : "关";
   }
 
   // 使用现有工作队列。授权失败或旧版本停止轮询，临时错误退避。
-  void updateRemote(final Object token, long now) {
+  void updateRemote(final Object token, final long now) {
+    final long attempt = stats.connectedAt;
+    if (attempt <= 0 || !stats.authorizedNow()) return;
     if (token == null || token == deniedToken || closed.get() || staleNetwork) return;
     if (token == monitorToken && now < monitorNext) return;
     if (!sampling.compareAndSet(false, true)) return;
@@ -3271,7 +3476,10 @@ final class LocalSocks implements Closeable {
             public void run() {
               Call call = null;
               try {
-                if (token != FlowPanel.remoteViewer() || closed.get() || staleNetwork) return;
+                if (token != FlowPanel.remoteViewer() || closed.get() || staleNetwork
+                    || attempt != stats.connectedAt || !stats.authorizedNow()) return;
+                if (!FlowStats.fresh(android.os.SystemClock.elapsedRealtime(), now, 1500))
+                  throw new IOException("monitor_queue_timeout");
                 call =
                     track(
                         auth.relayCall(
@@ -3281,44 +3489,55 @@ final class LocalSocks implements Closeable {
                             RequestBody.create(new byte[0], BINARY)));
                 call.timeout().timeout(3, TimeUnit.SECONDS);
                 try (Response response = call.execute()) {
-                  if (response.code() == 403 || response.code() == 401 || response.code() == 409) {
+                  if (response.code() == 409) {
+                    remoteCpu = remoteWall = -1;
+                    stats.publishRemote(token, attempt, "控制通道重新认证中 · 等待重试");
+                    return;
+                  }
+                  if (response.code() == 403 || response.code() == 401) {
                     deniedToken = token;
-                    stats.publishRemote(token, "服务端未开放或本设备未获监控权限");
+                    stats.publishRemote(token, attempt, "服务端未开放或本设备未获监控权限");
                     return;
                   }
                   if (response.code() != 200
                       || response.protocol() != Protocol.HTTP_2
                       || response.body() == null) throw new IOException();
                   org.json.JSONObject obj =
-                      new org.json.JSONObject(ascii(limited(response.body().byteStream(), 4096)));
+                      new org.json.JSONObject(ascii(limited(response.body().byteStream(), 8192)));
+                  if (!FlowStats.fresh(android.os.SystemClock.elapsedRealtime(), now, 4500))
+                    throw new IOException("monitor_sample_expired");
                   if (!obj.has("cpu_ms")) {
                     deniedToken = token;
-                    stats.publishRemote(token, "服务端暂不支持监控");
+                    stats.publishRemote(token, attempt, "服务端暂不支持监控");
                     return;
                   }
                   long cpu = obj.optLong("cpu_ms", -1),
-                      wall = obj.optLong("uptime_ms", android.os.SystemClock.elapsedRealtime());
+                      wall = obj.optLong("uptime_ms", -1);
+                  if (wall < 0) remoteCpu = remoteWall = -1;
                   String usage =
                       cpu < 0
                           ? "不可用"
                           : remoteCpu >= 0 && cpu >= remoteCpu && wall > remoteWall && wall - remoteWall < 4500
-                              ? (100 * (cpu - remoteCpu) / (wall - remoteWall)) + "%"
+                              ? (long) (100.0 * (cpu - remoteCpu) / (wall - remoteWall)) + "%"
                               : "采样中";
                   long up = obj.getLong("up"), down = obj.getLong("down");
+                  if (up < 0 || down < 0 || obj.getLong("tcp_active") < 0
+                      || obj.getLong("udp_active") < 0) throw new IOException("monitor_counters");
                   long elapsed = wall - remoteWall;
-                  boolean valid = remoteWall > 0 && elapsed > 0 && elapsed < 4500
-                      && up >= remoteUp && down >= remoteDown
+                  boolean valid = FlowStats.rateReady(wall, remoteWall, 4500, up, down, remoteUp, remoteDown)
                       && (cpu < 0 || remoteCpu < 0 || cpu >= remoteCpu);
                   long upRate = valid ? (long) ((up - remoteUp) * 1000.0 / elapsed) : -1;
                   long downRate = valid ? (long) ((down - remoteDown) * 1000.0 / elapsed) : -1;
-                  String memory = obj.isNull("rss_kib") ? "未知"
-                      : FlowStats.format(obj.getLong("rss_kib") * 1024);
-                  String activity = "文件描述符  " + (obj.isNull("fd") ? "未知" : obj.getInt("fd"))
-                      + "\n运行时间  " + (obj.has("uptime_seconds")
-                          ? android.text.format.DateUtils.formatElapsedTime(obj.getLong("uptime_seconds"))
-                          : "未知");
-                  activity += "\n在线设备  " + obj.optString("online_devices", "—")
-                      + "    ·    1 分钟负载  " + obj.optString("load1", "—");
+                  long rss = obj.optLong("rss_kib", -1), uptime = obj.optLong("uptime_seconds", -1);
+                  String memory = rss < 0 || rss > Long.MAX_VALUE / 1024 ? "未知"
+                      : FlowStats.format(rss * 1024);
+                  double load = obj.optDouble("load1", -1);
+                  String activity = "文件描述符  " + counter(obj, "fd")
+                      + "\n运行时间  " + (uptime >= 0
+                          ? android.text.format.DateUtils.formatElapsedTime(uptime) : "未知")
+                      + "\n在线设备  " + counter(obj, "online_devices")
+                      + "    ·    1 分钟负载  " + (load >= 0 && !Double.isInfinite(load)
+                          ? String.format(Locale.ROOT, "%.2f", load) : "—");
                   long probes = obj.optLong("cache_probes", -1), hits = obj.optLong("cache_hits", -1);
                   activity += "\nDNS 缓存命中（本进程）  "
                       + LinkQuality.percent(hits, probes);
@@ -3336,15 +3555,15 @@ final class LocalSocks implements Closeable {
                   remoteDown = down;
                   remoteCpu = cpu;
                   remoteWall = wall;
-                  if (!closed.get() && !staleNetwork && stats.authorizationDeadline != Long.MIN_VALUE)
-                    stats.publishRemote(new FlowStats.ServerSample(token, null, upRate, downRate,
+                  if (!closed.get() && !staleNetwork && stats.authorizedNow())
+                    stats.publishRemote(attempt, new FlowStats.ServerSample(token, now, null, upRate, downRate,
                         usage, memory, Long.toString(obj.getLong("tcp_active")),
-                        Long.toString(obj.getLong("udp_active")), activity, totals, features, serverNetwork(obj)));
+                        Long.toString(obj.getLong("udp_active")), activity, totals, features, serverNetwork(obj, valid)));
                 }
               } catch (Exception e) {
                 monitorNext = android.os.SystemClock.elapsedRealtime() + 4000;
                 remoteCpu = remoteWall = -1;
-                stats.publishRemote(token, "采样中断 · 4 秒后重试");
+                stats.publishRemote(token, attempt, "采样中断 · 4 秒后重试");
               } finally {
                 if (call != null) calls.remove(call);
                 auth.clearRelayTrace();
@@ -3353,28 +3572,81 @@ final class LocalSocks implements Closeable {
             }
           });
     } catch (RejectedExecutionException busy) {
+      remoteCpu = remoteWall = -1;
+      stats.publishRemote(token, attempt, "本机任务繁忙 · 等待重试");
       sampling.set(false);
     }
   }
 
-  private static String serverNetwork(org.json.JSONObject obj) {
-    if (!obj.has("tcp_sample_sent")) return "当前服务端未提供链路统计";
+  private final long[] lastTcp = {-1, -1, -1};
+
+  private String listenerStats(org.json.JSONObject obj, boolean continuous) {
+    org.json.JSONObject listener = obj.optJSONObject("listener");
+    String queue = listener == null ? "监听队列  暂无数据"
+        : "监听端口 " + counter(listener, "port") + " · 等待接收 "
+            + counter(listener, "waiting") + " / " + counter(listener, "capacity");
+    org.json.JSONArray counts = obj.optJSONArray("netns_tcp");
+    long[] delta = new long[3];
+    boolean available = counts != null && counts.length() == 3;
+    for (int i = 0; i < lastTcp.length; i++) {
+      long value = counts == null ? -1 : counts.optLong(i, -1);
+      if (value < 0) available = false;
+      if (lastTcp[i] < 0 || value < lastTcp[i]) continuous = false;
+      delta[i] = value - lastTcp[i];
+      lastTcp[i] = value;
+    }
+    return queue + "\n网络命名空间增量 · "
+        + (!available ? "暂无数据" : !continuous ? "采样中"
+            : "溢出 " + delta[0] + " · 丢弃 " + delta[1] + " · SYN Cookie " + delta[2]);
+  }
+
+  private final FlowStats.H3Stages uplinkStages = new FlowStats.H3Stages();
+  private final FlowStats.H3Stages downlinkStages = new FlowStats.H3Stages();
+
+  private String serverNetwork(org.json.JSONObject obj, boolean continuous) {
     long sent = obj.optLong("tcp_sample_sent", -1), retried = obj.optLong("tcp_sample_retried", -1);
-    String tcp = "TCP 重传占比  " + LinkQuality.percent(retried, sent)
+    String tcp = sent < 0 || retried < 0 ? "TCP 重传统计不可用" : "TCP 重传占比  " + LinkQuality.percent(retried, sent)
         + "\n进程累计 · 活跃业务通道采样  " + retried + " / " + sent;
-    String queue = "\nH3 共享回复队列满 · 累计丢弃  " + obj.optString("h3_queue_full", "—");
+    String queue = "\nH3 共享回复队列满 · 累计丢弃  " + counter(obj, "h3_queue_full");
+    long queued = obj.optLong("h3_queued_bytes", -1);
+    long submitted = obj.optLong("h3_submitted_bytes", -1);
+    String upStages = uplinkStages.render(obj.optJSONObject("h3_up_v1"), continuous, "H3 上行至目标 UDP");
+    String downStages = downlinkStages.render(obj.optJSONObject("h3_down_v1"), continuous, "H3 下行至 QUIC");
+    if (!upStages.isEmpty() || !downStages.isEmpty()) {
+      queue += upStages + downStages + "\n提交不代表送达 · 本地丢弃与网络判丢分列";
+    } else if (obj.has("h3_submitted"))
+      queue += "\nH3 下行入队  " + counter(obj, "h3_queued") + " 包 · "
+          + (queued < 0 ? "—" : FlowStats.format(queued))
+          + "\n提交给 QUIC  " + counter(obj, "h3_submitted") + " 包 · "
+          + (submitted < 0 ? "—" : FlowStats.format(submitted)) + "（未确认送达）";
+    org.json.JSONObject handshake = obj.optJSONObject("handshake_v1");
+    if (handshake != null) {
+      queue += "\n节点握手 · 进程累计（非当前设备）";
+      for (String protocol : new String[]{"h2", "h3"}) {
+        org.json.JSONObject h = handshake.optJSONObject(protocol);
+        if (h == null) continue;
+        queue += "\n" + protocol.toUpperCase(java.util.Locale.ROOT)
+            + " 完整 " + counter(h, "full") + " · 恢复 " + counter(h, "resumed")
+            + " · ECH 接受 " + counter(h, "ech") + "\n完整握手中混合组 4588 "
+            + counter(h, "hybrid_full") + " · 握手后策略拒绝 " + counter(h, "policy_rejected");
+      }
+    }
+    queue += "\n" + listenerStats(obj, continuous);
     org.json.JSONObject paths = obj.optJSONObject("paths");
-    if (paths == null) return tcp + queue
+    long age = obj.optLong("path_age_ms", -1);
+    if (paths == null || age < 0 || age >= 3000) return tcp + queue
         + (obj.optBoolean("h3") ? "\nQUIC · 等待路径采样" : "\nQUIC · 未监听");
     return tcp + queue
-        + "\n\n当前已绑定 QUIC 路径 · 存续期累计"
-        + "\n判丢率  " + LinkQuality.percent(paths.optLong("lost", -1), paths.optLong("sent", -1))
-        + "    PTO  " + paths.optString("pto", "—")
-        + "\n数据报判丢 / 发送  " + paths.optString("datagram_lost", "—")
-        + " / " + paths.optString("datagrams", "—")
-        + "\n通道队列满  " + paths.optString("queue_full", "—")
-        + "    发送错误  " + paths.optString("socket_errors", "—")
-        + "\n服务端生成回复时样本年龄  " + obj.optString("path_age_ms", "—") + " ms";
+        + "\n\n已绑定设备的 QUIC 路径 · 存续连接累计"
+        + "\n已就绪连接  " + counter(paths, "ready") + "    承载流  " + counter(paths, "streams")
+        + "\n曾出现本地异常的存续连接  " + counter(paths, "affected")
+        + "\n网络判丢率  " + LinkQuality.percent(paths.optLong("lost", -1), paths.optLong("sent", -1))
+        + "    PTO  " + counter(paths, "pto")
+        + "\n数据报判丢 / 发送  " + counter(paths, "datagram_lost")
+        + " / " + counter(paths, "datagrams")
+        + "\n通道队列满  " + counter(paths, "queue_full")
+        + "    发送错误  " + counter(paths, "socket_errors")
+        + "\n服务端生成回复时样本年龄  " + counter(obj, "path_age_ms") + " ms";
   }
 
   void healthUi() {
@@ -3465,7 +3737,7 @@ final class LocalSocks implements Closeable {
   public void close() {
     if (!closed.compareAndSet(false, true)) return;
     synchronized (this) {
-      if (h3 != null) h3.close();
+      h3.closeAll();
     }
     invalidateDirect();
     dnsBindings.close();
@@ -3540,6 +3812,8 @@ final class UdpPending {
   private final long maxAge;
   private int bytes, peak;
   private long maxWait, expired;
+  private final FlowStats stats;
+  private final boolean inbound;
   private boolean closed;
   private final RelayAts.Budget global;
 
@@ -3552,6 +3826,12 @@ final class UdpPending {
   }
 
   UdpPending(int packets, int limit, RelayAts.Budget shared, long age) {
+    this(packets, limit, shared, age, null, false);
+  }
+
+  UdpPending(int packets, int limit, RelayAts.Budget shared, long age, FlowStats stats, boolean inbound) {
+    this.stats = stats;
+    this.inbound = inbound;
     if (packets <= 0 || limit <= 0 || shared == null || age <= 0)
       throw new IllegalArgumentException("udp_queue_limit");
     maxPackets = packets;
@@ -3560,36 +3840,54 @@ final class UdpPending {
     maxAge = age;
   }
 
-  private void expire() {
-    long now = System.nanoTime();
-    while (!queue.isEmpty() && now - queue.peekFirst().queued >= queue.peekFirst().age) {
-      Entry e = queue.removeFirst();
-      bytes -= e.data.length;
-      global.release((long) e.data.length + ENTRY_CHARGE);
-      expired++;
+  // After admission, short-lived packets may expire before an older opening packet.
+  // Track only deadlines that break FIFO expiry order; normal queues need no scan.
+  private boolean unordered;
+  private long nextEarly;
+
+  private void trackDeadline(Entry previous, Entry entry) {
+    if (previous == null) return;
+    long deadline = entry.queued + entry.age;
+    if (deadline - (previous.queued + previous.age) < 0
+        && (!unordered || deadline - nextEarly < 0)) {
+      nextEarly = deadline;
+      unordered = true;
     }
   }
 
-  private void expireAll() {
+  private void expire() {
     long now = System.nanoTime();
+    while (!queue.isEmpty() && now - queue.peekFirst().queued >= queue.peekFirst().age)
+      discard(queue.removeFirst());
+    if (queue.isEmpty()) unordered = false;
+    if (!unordered || now - nextEarly < 0) return;
+    unordered = false;
+    Entry previous = null;
     java.util.Iterator<Entry> it = queue.iterator();
     while (it.hasNext()) {
       Entry e = it.next();
       if (now - e.queued >= e.age) {
         it.remove();
-        bytes -= e.data.length;
-        global.release((long) e.data.length + ENTRY_CHARGE);
-        expired++;
+        discard(e);
+      } else {
+        trackDeadline(previous, e);
+        previous = e;
       }
     }
+  }
+
+  private void discard(Entry e) {
+    bytes -= e.data.length;
+    global.release((long) e.data.length + ENTRY_CHARGE);
+    droppedExpired(e.data.length);
   }
 
   synchronized long expiredCount() {
     return expired;
   }
 
-  static UdpPending h3Inbound(int limit, RelayAts.Budget shared, long age) {
-    return new UdpPending(limit / ENTRY_CHARGE, limit, shared, age);
+  static UdpPending h3Inbound(int limit, RelayAts.Budget shared, long age, FlowStats stats) {
+    return new UdpPending(limit / ENTRY_CHARGE, limit, shared, age, stats, true);
   }
 
   synchronized boolean offerOwned(byte[] p) {
@@ -3600,7 +3898,9 @@ final class UdpPending {
         || !global.acquire((long) p.length + ENTRY_CHARGE)) return false;
     boolean added = false;
     try {
-      queue.addLast(new Entry(p, maxAge));
+      Entry entry = new Entry(p, maxAge);
+      trackDeadline(queue.peekLast(), entry);
+      queue.addLast(entry);
       added = true;
       bytes += p.length;
       peak = Math.max(peak, bytes);
@@ -3624,16 +3924,14 @@ final class UdpPending {
       throw new IllegalArgumentException("udp_queue_range");
     expire();
     if (closed) return false;
-    if (queue.size() >= maxPackets || length > maxBytes - bytes) expireAll();
     if (queue.size() >= maxPackets || length > maxBytes - bytes) return false;
     long charge = (long) length + ENTRY_CHARGE;
-    if (!global.acquire(charge)) {
-      expireAll();
-      if (!global.acquire(charge)) return false;
-    }
+    if (!global.acquire(charge)) return false;
     boolean added = false;
     try {
-      queue.addLast(new Entry(Arrays.copyOfRange(p, offset, offset + length), age));
+      Entry entry = new Entry(Arrays.copyOfRange(p, offset, offset + length), age);
+      trackDeadline(queue.peekLast(), entry);
+      queue.addLast(entry);
       added = true;
       bytes += length;
       peak = Math.max(peak, bytes);
@@ -3670,6 +3968,11 @@ final class UdpPending {
     return e == null ? null : e.data;
   }
 
+  synchronized boolean bulkReady(int limit) {
+    // Only a hint. pollWithin still verifies deadlines, pacing and byte limits.
+    return queue.size() >= limit && bytes >= 16384;
+  }
+
   synchronized byte[] pollWithin(int limit, RelayAts.Pacer pacer) {
     expire();
     Entry e = queue.peekFirst();
@@ -3677,7 +3980,7 @@ final class UdpPending {
     // Charge and remove exactly the same datagram even if its deadline passes here.
     Entry v = removeHead();
     if (System.nanoTime() - v.queued >= v.age) {
-      expired++;
+      droppedExpired(v.data.length);
       return null;
     }
     return v.data;
@@ -3702,8 +4005,12 @@ final class UdpPending {
     return e.age - (System.nanoTime() - e.queued);
   }
 
-  synchronized void droppedExpired() {
+  synchronized void droppedExpired(int size) {
     expired++;
+    if (stats != null) {
+      stats.udpExpired.incrementAndGet();
+      (inbound ? stats.expiredDownBytes : stats.expiredUpBytes).addAndGet(size);
+    }
   }
 
   synchronized byte[] poll(long time, TimeUnit unit) throws InterruptedException {

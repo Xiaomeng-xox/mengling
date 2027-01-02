@@ -12,7 +12,7 @@ final class FlowPanel extends ScrollView {
   private final MainActivity host;
   private final Appearance theme;
   private final LinearLayout body;
-  private final String node, ping;
+  private final String node, nodeId;
   private final FlowStats initialStats = FlowStats.latest();
   private final boolean motion;
   private boolean detail, running;
@@ -61,9 +61,9 @@ final class FlowPanel extends ScrollView {
         content.setVisibility(show ? VISIBLE : GONE);
         if (show && status != null) {
           FlowStats f = FlowStats.latest();
-          boolean live = MengVpnService.status().contains("已连接") && f.connectedAt > 0;
-          renderQuality(f, live && f.healthUiAt > 0
-              && android.os.SystemClock.elapsedRealtime() - f.healthUiAt < 3000, live);
+          boolean live = MengVpnService.panelConnected(f);
+          renderQuality(f, live && FlowStats.fresh(
+              android.os.SystemClock.elapsedRealtime(), f.healthUiAt, 3000), live);
         }
       }
     });
@@ -80,7 +80,7 @@ final class FlowPanel extends ScrollView {
     update(retrans, data == null ? "—" : data.tcp.ratio);
     update(loss, data == null ? "—" : data.quic.ratio);
     update(qualitySource, data == null ? state : !primary.active ? "等待活跃通道 · — 表示无有效样本"
-        : (primary == data.quic ? "延迟取自 QUIC" : "延迟取自 TCP") + " · 比例按本机发送方向统计");
+        : (primary == data.quic ? "延迟取自 QUIC" : "延迟取自 TCP") + " · 比例为近 30 秒本机发送统计");
     fill(cpuBar, fresh ? f.cpuPercent : -1);
     fill(heapBar, fresh ? f.heapPercent : -1);
     if (tcpDetail.isShown() || quicDetail.isShown() || udpDetail.isShown()) {
@@ -90,7 +90,9 @@ final class FlowPanel extends ScrollView {
       tcpChart.show(data == null ? null : data.tcp.history);
       quicChart.show(data == null ? null : data.quic.history);
       update(udpDetail, !connected ? state : "队列拒绝  " + f.queueRejected.get()
-          + "    过期  " + f.udpExpired.get() + "\n超长  " + f.udpOversized.get()
+          + "    过期  " + f.udpExpired.get()
+          + "\nUDP 过期载荷  ↑ " + FlowStats.format(f.expiredUpBytes.get())
+          + "  ↓ " + FlowStats.format(f.expiredDownBytes.get()) + "\n超长  " + f.udpOversized.get()
           + "    格式或来源拒绝  " + f.udpMalformed.get()
           + "\n策略拦截（全部协议）  " + f.blocked.get());
     }
@@ -203,10 +205,11 @@ final class FlowPanel extends ScrollView {
   // 展示当前订阅的服务端快照，区分缺失和过期数据。
   private void renderServer(FlowStats f, long now) {
     FlowStats.ServerSample s = f.remote;
-    String message = !MengVpnService.status().contains("已连接") ? "请先连接节点"
+    String message = !MengVpnService.panelConnected(f) ? "请先连接节点"
+        : !f.authorizedNow() ? "授权失效或待确认"
         : s == null || s.owner != subscription ? "正在获取服务器状态…"
         : s.error != null ? s.error
-        : now - s.at > 4500 ? "数据已过期 · 等待更新" : null;
+        : !FlowStats.fresh(now, s.at, 4500) ? "数据已过期 · 等待更新" : null;
     if (message != null) {
       if (!message.contentEquals(serverState.getText())) serverState.setText(message);
       serverData.setVisibility(GONE);
@@ -214,7 +217,7 @@ final class FlowPanel extends ScrollView {
       displayed = null;
       return;
     }
-    String age = "接收于 " + (now - s.at) / 1000 + " 秒前   ·   统计全部设备";
+    String age = "请求于 " + (now - s.at) / 1000 + " 秒前   ·   统计全部设备";
     if (!age.contentEquals(serverState.getText())) serverState.setText(age);
     if (s == displayed) return;
     displayed = s;
@@ -287,12 +290,12 @@ final class FlowPanel extends ScrollView {
     return Math.round(getResources().getDisplayMetrics().density * v);
   }
 
-  FlowPanel(MainActivity host, Appearance theme, String node, String ping, boolean motion) {
+  FlowPanel(MainActivity host, Appearance theme, String node, String nodeId, boolean motion) {
     super(host);
     this.host = host;
     this.theme = theme;
     this.node = node;
-    this.ping = ping;
+    this.nodeId = nodeId;
     this.motion = motion;
     showHealth = host.getSharedPreferences(MengVpnService.PREFS, 0).getBoolean(HEALTH_UI, false);
     body = new LinearLayout(host);
@@ -370,7 +373,6 @@ final class FlowPanel extends ScrollView {
   private TextView status, routeCount, rates, dnsState, details, targets, healthState;
   private Spinner filter;
   private EditText search;
-  private boolean capture;
   private Switch captureToggle;
   private FlowStats capturing;
   private Plot diagram, chart;
@@ -392,24 +394,24 @@ final class FlowPanel extends ScrollView {
     FlowStats f = FlowStats.latest();
     long now = android.os.SystemClock.elapsedRealtime(), u = f.up.get(), d = f.down.get();
     if (observedSince != f.connectedAt) {
+      if (observedSince != 0) stopCapture();
       observedSince = f.connectedAt;
       prevTime = 0;
       clearChart();
     }
     if (observed != f) {
       if (observed != null && remoteToggle != null) remoteToggle.setChecked(false);
-      boolean wanted = captureToggle != null && captureToggle.isChecked();
       stopCapture();
       observed = f;
-      if (wanted && captureToggle != null) captureToggle.setChecked(true);
       cursor = 0;
       samples = 0;
       prevTime = 0;
       java.util.Arrays.fill(upHistory, 0);
       java.util.Arrays.fill(downHistory, 0);
     }
-    boolean connected = MengVpnService.status().contains("已连接") && f.connectedAt > 0;
-    boolean fresh = connected && f.healthUiAt > 0 && now - f.healthUiAt < 3000;
+    boolean connected = MengVpnService.panelConnected(f);
+    long healthAt = f.healthUiAt;
+    boolean fresh = connected && FlowStats.fresh(now, healthAt, 3000);
     if (status != null) {
       String duration =
           connected
@@ -427,20 +429,22 @@ final class FlowPanel extends ScrollView {
               + MengVpnService.status()
               + (connected ? " · " + duration + "\n" + MengVpnService.transportLabel() : ""));
       if (connectionInfo.isShown())
-        update(connectionInfo, (connected && f == initialStats ? ping : "节点延迟 · 暂无有效测量")
+        update(connectionInfo, (connected && f == initialStats ? host.panelMeasurement(nodeId) : "节点延迟 · 暂无有效测量")
             + (connected ? "\n" + MengVpnService.controlLabel() : ""));
       update(resources,
           fresh
-              ? f.resources + "\nJava 堆占用  " + f.heapPercent + "%  ·  TCP " + f.active.get() + "  ·  UDP " + f.udpFlows.get()
+              ? "本机采样 · " + (now - healthAt) / 1000 + " 秒前\n" + f.resources + "\nJava 堆占用  " + f.heapPercent + "%  ·  TCP " + f.active.get() + "  ·  UDP " + f.udpFlows.get()
               : connected ? "等待本机采样" : "连接后可查看");
-      long quotaTime = f.quotaAt;
-      boolean valid = connected && quotaTime > 0 && now >= quotaTime && now - quotaTime < 35000;
-      String quotaText = valid ? f.quotaLabel : "配额未获取或已过期";
-      int percent = valid ? f.quotaPercent : -1;
+      long checked = f.statusAt;
+      boolean recent = connected && FlowStats.fresh(now, checked, 8000) && f.authorizedNow();
+      FlowStats.Quota limit = recent ? f.quota : null;
+      String quotaText = limit == null ? "配额未获取或已过期" : limit.label;
+      int percent = limit == null ? -1 : limit.percent;
       String summary =
           connected
               ? "授权剩余  "
-                  + f.authorizationLabel()
+                  + (recent ? f.authorizationLabel() + " · " + (now - checked) / 1000 + " 秒前核对"
+                      : "等待服务端确认")
                   + "\n"
                   + quotaText
                   + "\n本次中转  ↓ "
@@ -457,13 +461,7 @@ final class FlowPanel extends ScrollView {
       int visibility = showBar ? VISIBLE : GONE;
       if (quotaBar.getVisibility() != visibility) quotaBar.setVisibility(visibility);
       long elapsed = now - prevTime;
-      boolean ready =
-          connected
-              && prevTime > 0
-              && elapsed > 0
-              && elapsed < 2500
-              && u >= prevUp
-              && d >= prevDown;
+      boolean ready = connected && FlowStats.rateReady(now, prevTime, 2500, u, d, prevUp, prevDown);
       if (ready) {
         upRate = (long) ((u - prevUp) * 1000.0 / elapsed);
         downRate = (long) ((d - prevDown) * 1000.0 / elapsed);
@@ -471,10 +469,8 @@ final class FlowPanel extends ScrollView {
         downHistory[cursor] = downRate;
         cursor = (cursor + 1) % upHistory.length;
         samples = Math.min(samples + 1, upHistory.length);
-      } else if (!connected || elapsed >= 2500) {
-        cursor = samples = 0;
-        java.util.Arrays.fill(upHistory, 0);
-        java.util.Arrays.fill(downHistory, 0);
+      } else if (samples != 0) {
+        clearChart();
       }
       prevTime = connected ? now : 0;
       prevUp = u;
@@ -487,28 +483,24 @@ final class FlowPanel extends ScrollView {
       } else routeCount.setText("等待连接");
       diagram.setVisibility(connected ? VISIBLE : GONE);
     }
-    if (dnsState != null && dnsState.isShown())
-      update(dnsState,
-          "应答成功率（RCODE 0）  " + LinkQuality.percent(f.dnsOk.get(), f.dnsOk.get() + f.dnsFail.get())
-              + "\n成功 " + f.dnsOk.get()
-              + " · 失败 "
-              + f.dnsFail.get()
-              + "\n最近 "
-              + (f.dnsOk.get() + f.dnsFail.get() == 0 ? "未成功采样" : f.dnsMs.get() + " ms")
-              + " · "
-              + f.dns
+    if (dnsState != null && dnsState.isShown()) {
+      long ok = f.dnsOk.get(), failed = f.dnsFail.get();
+      update(dnsState, !connected ? "连接后查看 DNS 状态" :
+          "累计应答成功率（RCODE 0）  " + LinkQuality.percent(ok, ok + failed)
+              + "\n成功 " + ok + " · 失败 " + failed
+              + "\n最近 " + f.lastDns(now)
               + "\nUDP/DNS 关联 "
               + f.udpActive.get()
               + " · 临时域名关联 "
               + f.hintCount()
-              + (f.queryProbe.isEmpty() ? "" : "\n" + f.queryProbe));
+              + (f.queryProbe.isEmpty() ? "" : "\n启动时独立查询 · " + f.queryProbe));
+    }
     if (serverState != null && subscription != null) {
       if (connected) MengVpnService.requestSample(subscription, f, now);
       renderServer(f, now);
     }
     if (showHealth && healthState != null && healthState.isShown()) {
-      boolean live =
-          f.healthUiAt > 0 && MengVpnService.status().contains("已连接") && now - f.healthUiAt < 2500;
+      boolean live = fresh;
       int count = live ? f.healthAssociations : -1;
       fill(taskBar, live && f.healthResourceLimit > 0
           ? (int) (100L * f.healthResourceUsed / f.healthResourceLimit) : -1);
@@ -542,9 +534,12 @@ final class FlowPanel extends ScrollView {
               + " 次");
     }
     if (details != null)
-      details.setText(f.summary() + (showHealth ? "\n\n内部健康采样（最后一次）：\n" + f.healthDetail : ""));
+      update(details, (connected ? "" : "历史统计 · 当前未连接\n") + f.summary()
+          + (showHealth ? "\n\n内部健康采样\n"
+              + (connected && FlowStats.fresh(now, f.healthDetailAt, 8000)
+                  ? f.healthDetail : "未开启或样本已过期") : ""));
     if (targets != null)
-      targets.setText(
+      update(targets, !connected ? "连接后查看实时目标" :
           f.history(
               filter == null ? "全部" : String.valueOf(filter.getSelectedItem()),
               search == null ? "" : search.getText().toString()));
@@ -580,7 +575,7 @@ final class FlowPanel extends ScrollView {
   private void stopCapture() {
     if (capturing != null) capturing.capture(false);
     capturing = null;
-    capture = false;
+    if (search != null) search.setText("");
     if (captureToggle != null && captureToggle.isChecked()) captureToggle.setChecked(false);
   }
 
@@ -763,7 +758,8 @@ final class FlowPanel extends ScrollView {
       badge.setCornerRadius(dp(10));
       protocol.setBackground(badge);
       LinearLayout speed = card();
-      label(speed, "实时网络速率 · 最近 60 秒", 17, true);
+      label(speed, "本机速率 · 最近 60 次采样", 17, true);
+      label(speed, "约每秒更新 · 按本机流量增量计算", 13, false);
       LinearLayout ratesRow = pair(speed);
       rates = metric(ratesRow, "↓ 下载", 0xff9967ed);
       upLabel = metric(ratesRow, "↑ 上传", 0xff139c89);
@@ -872,13 +868,15 @@ final class FlowPanel extends ScrollView {
           public void onCheckedChanged(CompoundButton button, boolean on) {
             if (capturing != null) capturing.capture(false);
             capturing = null;
-            capture = false;
             if (on) {
               capturing = FlowStats.latest();
               capturing.capture(true);
-              capture = true;
             }
-            if (targets != null) targets.setText(FlowStats.latest().history());
+            if (!on && search != null) search.setText("");
+            if (targets != null) {
+              FlowStats f = FlowStats.latest();
+              targets.setText(MengVpnService.panelConnected(f) ? f.history() : "连接后查看实时目标");
+            }
           }
         });
     filter = new Spinner(host);
@@ -889,6 +887,7 @@ final class FlowPanel extends ScrollView {
             new String[] {"全部", "中转", "直连", "拦截", "DNS"}));
     live.addView(filter);
     search = new EditText(host);
+    search.setSaveEnabled(false);
     search.setSingleLine(true);
     search.setHint("搜索域名 / IP");
     live.addView(search);

@@ -20,6 +20,7 @@ final class DnsProfile {
   static final String DEFAULT_REMOTE = "1.1.1.1";
   static final String DEFAULT_LOCAL = "https://dns.alidns.com/dns-query";
   final String url, host;
+  final boolean customEndpoints;
   final Map<String, List<InetAddress>> hosts;
   final List<InetAddress> endpoints;
 
@@ -67,6 +68,7 @@ final class DnsProfile {
       put(m, name, Arrays.asList(pair[1].split(",", -1)));
     }
     hosts = Collections.unmodifiableMap(m);
+    customEndpoints = supplied.contains(host);
     endpoints = hosts.get(host);
     if (endpoints == null || endpoints.isEmpty()) throw new IOException("doh_hosts_required");
   }
@@ -84,7 +86,7 @@ final class DnsProfile {
       if (!VpnPolicy.publicIPv4(VpnPacket.ipv4(v))) throw new IOException("remote_dns_public");
       return v;
     }
-    boolean doh = v.startsWith("https://");
+    boolean doh = v.regionMatches(true, 0, "https://", 0, 8);
     URI u = new URI(doh ? v : v.startsWith("tls://") || v.startsWith("dot://") ? v : "tls://" + v);
     String h = u.getHost();
     if (h == null
@@ -100,7 +102,7 @@ final class DnsProfile {
         throw new IOException("remote_doh_path");
       return "https://"
           + h.toLowerCase(Locale.ROOT)
-          + (u.getPort() < 0 ? "" : ":" + u.getPort())
+          + (u.getPort() < 0 || u.getPort() == 443 ? "" : ":" + u.getPort())
           + u.getRawPath();
     }
     if (u.getRawPath() != null && !u.getRawPath().isEmpty())

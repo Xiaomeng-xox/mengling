@@ -47,14 +47,15 @@ public final class MengVpnService extends VpnService {
   private volatile Session session;
   private static volatile Session connected;
 
-  static LocalSocks testLane(String node, String origin, String auth, boolean hybrid) {
+  static LocalSocks testLane(String node, String origin, String auth, boolean hybrid, byte[] ech) {
     Session current = connected;
     if (current == null
         || current.cancelled
         || !current.traffic.id.equals(node)
         || !current.origin.equals(origin)
         || !current.authId.equals(auth)
-        || current.requireHybrid != hybrid)
+        || current.requireHybrid != hybrid
+        || !java.util.Arrays.equals(current.sessionEch, ech))
       return null;
     return current.socks;
   }
@@ -87,7 +88,7 @@ public final class MengVpnService extends VpnService {
   static ActiveLink activeLink() {
     Session c = connected;
     LocalSocks lane = c == null ? null : c.socks;
-    if (lane == null || c.cancelled || !status.contains("已连接")) return null;
+    if (lane == null || !panelConnected(c.traffic.stats)) return null;
     ActiveLink link = new ActiveLink(c, lane);
     return c == connected && !c.cancelled && lane == c.socks ? link : null;
   }
@@ -116,6 +117,13 @@ public final class MengVpnService extends VpnService {
     if (c == null || c.cancelled || c.traffic.stats != stats || token != FlowPanel.remoteViewer()) return;
     LocalSocks s = c.socks;
     if (s != null) s.updateRemote(token, now);
+  }
+
+  static boolean panelConnected(FlowStats stats) {
+    Session c = connected;
+    LocalSocks lane = c == null ? null : c.socks;
+    return lane != null && lane.networkCurrent() && !c.cancelled && c.traffic.stats == stats
+        && stats.connectedAt > 0 && status.contains("已连接") && c == connected && lane == c.socks;
   }
 
   static String controlLabel() {
@@ -1157,6 +1165,27 @@ public final class MengVpnService extends VpnService {
       finish(failed ? "VPN 启动失败" : "未连接", failed ? terminalDetail : "点击启动 · 长按测速");
     }
 
+    private byte[] sessionEch;
+    private boolean policyLoaded;
+
+    private String nodePolicyProblem() {
+      try {
+        NodeVault vault = new NodeVault(getSharedPreferences("ml_ui_nodes", MODE_PRIVATE));
+        NodeFields node = vault.sessionNode(traffic.id);
+        if (node.echBlocked()) return node.echPolicy().notice;
+        byte[] config = node.echConfig();
+        if (policyLoaded && !java.util.Arrays.equals(config, sessionEch))
+          return "ECH 配置已变更，请断开后重新连接";
+        sessionEch = config;
+        policyLoaded = true;
+        if (!node.matchesSession(origin, authId, bootstrapAddress, requireHybrid))
+          return "节点配置已变更，请断开后重新选择节点";
+        return null;
+      } catch (Exception unavailable) {
+        return "无法确认节点配置，请解锁设备并检查已保存的节点";
+      }
+    }
+
     private void runConnections(ConnectivityManager cm, ParcelFileDescriptor tun) {
       RetryState state = new RetryState();
       while (!cancelled) {
@@ -1165,7 +1194,13 @@ public final class MengVpnService extends VpnService {
         Attempt attempt = new Attempt();
         manualRetry = false;
         try {
-          if (!connectAndMonitor(cm, tun, state, attempt))
+          String problem = nodePolicyProblem();
+          if (cancelled) return;
+          if (problem != null) {
+            attempt.manual = true;
+            attempt.failureDetail = problem;
+            Diagnostics.event(TAG, "node_policy", "blocked", -1);
+          } else if (!connectAndMonitor(cm, tun, state, attempt))
             return;
         } catch (Exception e) {
           if (!cancelled)
@@ -1234,8 +1269,8 @@ public final class MengVpnService extends VpnService {
         if (attempt.registrationCode != 0)
           delay = Math.max(delay, RegistrationIssue.retryDelay(attempt.registrationCode));
         if (!attempt.denied && !state.nativeUnsafe)
-          delay += java.util.concurrent.ThreadLocalRandom.current().nextInt(150);
-        healthPhase("retry_wait", 35000);
+          delay += java.util.concurrent.ThreadLocalRandom.current().nextLong(1 + Math.min(3000, delay / 5));
+        healthPhase("retry_wait", Math.max(35000L, delay + 5000));
         if (health != null)
           Diagnostics.health("retry_delay", " ms=" + delay);
         long until = SystemClock.elapsedRealtime() + delay;
@@ -1243,7 +1278,8 @@ public final class MengVpnService extends VpnService {
           if (health != null)
             health.beat();
           try {
-            Thread.sleep(250);
+            long remaining = until - SystemClock.elapsedRealtime();
+            if (remaining > 0) Thread.sleep(Math.min(250, remaining));
           } catch (InterruptedException e) {
             if (cancelled)
               break;
@@ -1355,7 +1391,7 @@ public final class MengVpnService extends VpnService {
           authId,
           identity,
           settings.udpRelay && settings.h2Udp,
-          requireHybrid);
+          requireHybrid, sessionEch);
       if (cancelled)
         return false;
       // Authentication first. A typed unregistered result from the expected
@@ -1390,7 +1426,9 @@ public final class MengVpnService extends VpnService {
       attempt.stage = "carrier_start";
       healthPhase("carrier_start", 60000);
       publishStatus("正在建立传输通道", "初始化独立 H2 载体");
-      carriers.startAfterControl();
+      carriers.startAfterControl(() -> {
+        if (cancelled || epoch != networkEpoch.get()) throw new IOException("network_changed");
+      });
       if (cancelled)
         return false;
       if (epoch != networkEpoch.get())
@@ -1553,6 +1591,7 @@ public final class MengVpnService extends VpnService {
             }
           });
       socks.requireH3Hybrid(requireHybrid);
+      socks.setH3Ech(sessionEch);
       socks.networkFeatures(localV6, systemBusinessDns);
       socks.configureDirectAudit(auditDirect);
       socks.configureRemoteDns(remoteSpec, compareDns);
@@ -1572,6 +1611,7 @@ public final class MengVpnService extends VpnService {
           diagnosticSample = SystemClock.elapsedRealtime() + 30000;
       boolean udpReady = socks.udpReady();
       long degradedSince = 0;
+      boolean waitingForData = false, waitingForDns = false;
       boolean wasDnsDegraded = bootstrapFallback, wasV6 = socks.ipv6Ready();
       while (!cancelled) {
         Thread.sleep(250);
@@ -1665,36 +1705,44 @@ public final class MengVpnService extends VpnService {
           } catch (LocalSocks.RelayDenied e) {
             throw e;
           } catch (Exception transientFailure) {
+            traffic.stats.statusAt = 0;
+            socks.controlAt = 0;
             Diagnostics.failure(TAG, "control_recover", transientFailure, -1);
             carriers.control.requireCarrierAuth();
           }
-          if (!carriers.usable()) {
+          boolean draining = carriers.drainingData();
+          boolean dnsMissing = !carriers.dnsReady();
+          boolean recovered = degradedSince != 0;
+          if (!draining && !carriers.sessionReady()) {
             if (degradedSince == 0) {
               degradedSince = now;
               publishStatus("传输通道正在恢复", "保留健康连接 · 不回落直连");
             }
-            // A known draining business carrier may finish within the bounded drain interval.
-            // Explicit denial, expiry, network change and direct guard still take priority.
             long recoveryLimit = carriers.hasDrainingBusiness() ? 30000 : 8000;
             if (SystemClock.elapsedRealtime() - degradedSince > recoveryLimit)
               throw new IOException("carrier_unavailable");
-          } else if (degradedSince != 0) {
+          } else {
             degradedSince = 0;
-            publishStatus(
-                socks.ipv6Ready() ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
-                "通道已恢复 · 出口 IP：" + traffic.stats.egress);
           }
           socks.networkFeatures(hasIpv6Route(cm, underlying), systemBusinessDns);
           boolean currentDnsDegraded = socks.dnsDegraded(), currentV6 = socks.ipv6Ready();
-          if (degradedSince == 0
-              && (currentDnsDegraded != wasDnsDegraded || currentV6 != wasV6))
-            publishStatus(
+          if (degradedSince == 0 && (recovered || draining != waitingForData
+              || dnsMissing != waitingForDns || currentDnsDegraded != wasDnsDegraded
+              || currentV6 != wasV6)) {
+            if (draining)
+              publishStatus("传输通道正在排空", "保留已有连接 · 等待空闲通道");
+            else if (dnsMissing)
+              publishStatus("已连接 · DNS 通道恢复中", "保留已有连接 · 解析遵循原有策略");
+            else publishStatus(
                 currentDnsDegraded
                     ? "已连接 · DNS 隐私降级"
                     : currentV6 ? "双栈 VPN 已连接" : "IPv4 VPN 已连接",
                 currentDnsDegraded
                     ? "系统 DNS 可能明文 · 查看诊断日志"
                     : "出口 IP：" + traffic.stats.egress);
+          }
+          waitingForData = draining;
+          waitingForDns = dnsMissing;
           wasDnsDegraded = currentDnsDegraded;
           wasV6 = currentV6;
           boolean currentUdp = socks.udpReady();
@@ -1829,7 +1877,10 @@ public final class MengVpnService extends VpnService {
       closeProtectedSockets();
       synchronized (Session.this) {
         socks = null;
-        traffic.stats.connectedAt = traffic.stats.quotaAt = 0;
+        traffic.stats.connectedAt = 0;
+        traffic.stats.queryProbe = "";
+        traffic.stats.quota = null;
+        traffic.stats.statusAt = traffic.stats.healthDetailAt = 0;
         traffic.stats.resetRemote();
         traffic.stats.stopSampling();
         traffic.stats.egress = "阻断 / 待恢复";

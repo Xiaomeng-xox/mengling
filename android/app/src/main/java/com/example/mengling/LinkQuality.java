@@ -30,7 +30,7 @@ final class LinkQuality {
     quic.reset();
   }
 
-  void sample(long now, AuthClient auth, RelayCarriers pool, H3Lane lane) {
+  void sample(long now, AuthClient auth, RelayCarriers pool, H3Pool<H3Lane> h3) {
     if (now <= last || now - last > 3000) {
       tcp.reset();
       quic.reset();
@@ -44,7 +44,10 @@ final class LinkQuality {
     for (Socket socket : sockets) tcp.add(socket, H3Lane.tcpQuality(socket));
     sockets.clear();
     quic.begin();
-    if (lane != null) quic.add(lane, lane.quality());
+    for (H3Pool.Slot<H3Lane> slot : h3.slots()) {
+      H3Lane lane = slot.lane;
+      if (lane != null) quic.add(lane, lane.quality());
+    }
     snapshot = new Snapshot(tcp.finish(now, false), quic.finish(now, true));
   }
 
@@ -88,7 +91,7 @@ final class LinkQuality {
       current.put(id, v);
       cwnd += v[4];
       pending += v[5];
-      mtu = v[6];
+      if (v[6] > 0 && (mtu == 0 || v[6] < mtu)) mtu = v[6];
       datagrams += v[7];
       long[] p = prior.get(id);
       if (p == null || v[1] < p[1] || v[2] < p[2] || v[3] < p[3]) {
@@ -144,8 +147,8 @@ final class LinkQuality {
           + "\n近 30 秒范围  " + (max == 0 ? "—" : ms(min) + " 至 " + ms(max))
           + "\n延迟波动  " + jitter
           + (h3 ? "\n判丢 / 发送包  " : "\n重传 / 发送数据段  ") + l + " / " + n
-          + (h3 ? "\n拥塞窗口  " + FlowStats.format(cwnd) + "    PTO  " + pending
-              + "\n路径 MTU  " + mtu + " B    已发数据报  " + datagrams
+          + (h3 ? "\n拥塞窗口合计  " + FlowStats.format(cwnd) + "    PTO  " + pending
+              + "\n最小路径 MTU  " + mtu + " B    已发数据报  " + datagrams
               : "\n采样通道  " + prior.size() + "    未确认段  " + pending
               + "\n拥塞窗口合计  " + cwnd + " 段");
       return new Reading(latest == 0 ? idle : ms(latest), jitter, ratio, info, history, latest > 0);

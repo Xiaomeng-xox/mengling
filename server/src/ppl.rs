@@ -35,27 +35,70 @@ pub(crate) fn global_padding(request: usize) -> usize {
     b.1 -= n;
     n
 }
-// Metadata has a separate mandatory budget so optional DATA padding cannot starve opens.
-// This receiver's burst/rate deliberately exceed one device's maximum admitted request rate.
-fn metadata_receive(n: usize) -> bool {
+// Keep the process ceiling. Reserve the final quarter for light users.
+struct MetadataBudget {
+    global: usize,
+    updated: std::time::Instant,
+    swept: std::time::Instant,
+    devices: std::collections::HashMap<String, (std::time::Instant, usize)>,
+}
+impl MetadataBudget {
+    const CAP: usize = 524288;
+    const DEVICE: usize = 131072;
+    fn new(now: std::time::Instant) -> Self {
+        Self { global: Self::CAP, updated: now, swept: now, devices: Default::default() }
+    }
+    fn take(&mut self, id: &str, n: usize, now: std::time::Instant) -> bool {
+        let ms = now.duration_since(self.updated).as_millis().min(4096) as usize;
+        if ms > 0 {
+            self.global = (self.global + ms * 128).min(Self::CAP);
+            self.updated += std::time::Duration::from_millis(ms as u64);
+            if self.global == Self::CAP { self.updated = now; }
+        }
+        let window = std::time::Duration::from_millis(4096);
+        if now.duration_since(self.swept) >= window {
+            self.devices.retain(|_, (at, _)| now.duration_since(*at) < window);
+            self.swept = now;
+        }
+        if n > self.global { return false; }
+        if !self.devices.contains_key(id) {
+            if self.devices.len() >= 16384 { return false; }
+            self.devices.insert(id.to_owned(), (now, Self::DEVICE));
+        }
+        let Some((at, credit)) = self.devices.get_mut(id) else { return false; };
+        let ms = now.duration_since(*at).as_millis().min(4096) as usize;
+        *credit = (*credit + ms * 32).min(Self::DEVICE);
+        *at += std::time::Duration::from_millis(ms as u64);
+        if *credit == Self::DEVICE { *at = now; }
+        let reserve = if self.global - n < Self::CAP / 4 { Self::DEVICE * 3 / 4 } else { 0 };
+        if *credit < n + reserve { return false; }
+        *credit -= n;
+        self.global -= n;
+        true
+    }
+}
+
+fn metadata_receive(id: &str, n: usize) -> bool {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
-    const CAP: usize = 524288;
-    static B: OnceLock<Mutex<(Instant, usize)>> = OnceLock::new();
-    let Ok(mut b) = B.get_or_init(|| Mutex::new((Instant::now(), CAP))).lock() else {
+    static B: OnceLock<Mutex<MetadataBudget>> = OnceLock::new();
+    let Ok(mut b) = B.get_or_init(|| Mutex::new(MetadataBudget::new(Instant::now()))).lock() else {
         return false;
     };
-    let now = Instant::now();
-    let ms = now.duration_since(b.0).as_millis();
-    if ms > 0 {
-        b.1 = b.1.saturating_add((ms.min(4096) as usize) * 128).min(CAP);
-        b.0 = now;
+    b.take(id, n, Instant::now())
+}
+
+#[test]
+fn sparse_device_keeps_headroom() {
+    let now = std::time::Instant::now();
+    let mut b = MetadataBudget::new(now);
+    for id in ["a", "b", "c"] {
+        for _ in 0..1024 { assert!(b.take(id, 128, now)); }
+        assert!(!b.take(id, 32, now));
     }
-    if n > b.1 {
-        return false;
-    }
-    b.1 -= n;
-    true
+    assert!(b.take("quiet", 128, now));
+    assert!(b.take("a", 128, now + std::time::Duration::from_secs(5)));
+    assert_eq!(b.devices.len(), 1);
 }
 // Aggregate receiver safety ceiling, sized above the honest per-device sender rate.
 fn receive_padding(n: usize) -> bool {
@@ -125,11 +168,9 @@ fn decode_open(value: &str, allow_domain: bool) -> Result<(String, Vec<u8>, bool
     ensure!(target.is_ascii(), "metadata_address");
     Ok((target.to_owned(), key, domain, body.len() - prefix - n))
 }
-pub fn open_target(value: &str, charge: bool) -> Result<(UdpTarget, Vec<u8>)> {
+pub fn open_target(value: &str, device: &str) -> Result<(UdpTarget, Vec<u8>)> {
     let (target, key, domain, padding) = decode_open(value, true)?;
-    if charge {
-        ensure!(metadata_receive(padding), "metadata_padding_capacity");
-    }
+    ensure!(metadata_receive(device, padding), "metadata_padding_capacity");
     if !domain {
         return Ok((
             UdpTarget::Ip(target.parse().context("metadata_address")?),

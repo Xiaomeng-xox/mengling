@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "antidote"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "307f1158c6f649671b2c5b2939b7513de520500dfe92913a49d5d313e44a6ee7"
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -851,6 +857,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "linked-hash-map"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
+
+[[package]]
+name = "linked_hash_set"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "984fb35d06508d1e69fc91050cceba9c0b748f983e6739fa2c7a9237154c52c8"
+dependencies = [
+ "linked-hash-map",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -875,7 +896,10 @@ dependencies = [
  "anyhow",
  "aws-lc-rs",
  "base64",
+ "boring",
+ "boring-sys",
  "bytes",
+ "foreign-types",
  "h2",
  "hex",
  "hickory-proto",
@@ -890,9 +914,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-boring",
  "tokio-rustls",
  "toml",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -1460,6 +1486,19 @@ dependencies = [
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-boring"
+version = "5.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8ecdb4184ad889b0b3d9b0c1c017ddb7fa5bfaf984206ffa1a8441e504c1bbe"
+dependencies = [
+ "antidote",
+ "boring",
+ "boring-sys",
+ "linked_hash_set",
+ "tokio",
 ]
 
 [[package]]

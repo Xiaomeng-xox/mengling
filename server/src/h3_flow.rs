@@ -1,6 +1,6 @@
 //! 由已认证的 H2 会话签发一次性票据，绑定 H3 数据报流和目标地址。
 
-use crate::vpn;
+use crate::{relay::Activity, vpn};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -9,22 +9,31 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+pub(crate) type Incoming = (Vec<u8>, usize, crate::diagnostic::Transit);
+
 pub struct Link {
     pub reap: Arc<tokio::sync::Notify>,
-    pub up: mpsc::Receiver<(Vec<u8>, usize)>,
+    pub up: mpsc::Receiver<Incoming>,
     pub down: mpsc::Sender<Reply>,
     pub cid: [u8; 16],
     pub stream: u64,
     pub nonce: Arc<str>,
 }
+pub struct Datagram {
+    pub data: Vec<u8>,
+    pub payload_len: usize,
+    pub(crate) trace: crate::diagnostic::Transit,
+    pub activity: std::sync::Weak<Activity>,
+}
+
 pub struct Reply {
     pub nonce: Arc<str>,
     pub cid: [u8; 16],
     pub stream: u64,
-    pub data: Option<Vec<u8>>,
+    pub data: Option<Datagram>,
 }
 impl Link {
-    pub fn datagram(&self, body: &[u8]) -> Option<Reply> {
+    pub fn datagram(&self, body: &[u8], activity: &Arc<Activity>) -> Option<Reply> {
         let mut header = [0; 9];
         let mut w = octets::OctetsMut::with_slice(&mut header);
         w.put_varint(self.stream / 4).ok()?;
@@ -36,9 +45,14 @@ impl Link {
         let mut data = Vec::with_capacity(len + body.len());
         data.extend_from_slice(&header[..len]);
         data.extend_from_slice(body);
-        Some(self.reply(Some(data)))
+        Some(self.reply(Some(Datagram {
+            data,
+            payload_len: body.len(),
+            trace: crate::diagnostic::Transit::new(None, 0),
+            activity: Arc::downgrade(activity),
+        })))
     }
-    fn reply(&self, data: Option<Vec<u8>>) -> Reply {
+    fn reply(&self, data: Option<Datagram>) -> Reply {
         Reply {
             nonce: self.nonce.clone(),
             cid: self.cid,
@@ -189,4 +203,58 @@ pub fn consume(value: &str) -> Option<String> {
     }
     let carrier = b.carrier.upgrade()?;
     (carrier.relay_device()? == b.owner).then_some(b.owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(nonce: &str) -> Link {
+        Link {
+            reap: Arc::new(tokio::sync::Notify::new()),
+            up: mpsc::channel(1).1,
+            down: mpsc::channel(1).0,
+            cid: [0; 16],
+            stream: 4,
+            nonce: nonce.into(),
+        }
+    }
+
+    #[test]
+    fn grant_is_single_use_and_requires_live_carrier() {
+        let carrier = Arc::new(vpn::Connection::default());
+        assert!(carrier.authorize_relay("test".into()));
+        let nonce = "a".repeat(64);
+        let grant = || {
+            issue(
+                &nonce,
+                "127.0.0.1:53".parse().unwrap(),
+                "test".into(),
+                carrier.clone(),
+            )
+            .unwrap()
+        };
+        let (ticket, mut receiver, path) = grant();
+        assert!(claim(&ticket.0, &path, Some("other"), link(&nonce)).is_none());
+        assert!(claim(&ticket.0, "/other", Some("test"), link(&nonce)).is_none());
+        assert_eq!(
+            claim(&ticket.0, &path, Some("test"), link(&nonce)).as_deref(),
+            Some("test")
+        );
+        assert_eq!(receiver.try_recv().unwrap().stream, 4);
+        assert!(claim(&ticket.0, &path, Some("test"), link(&nonce)).is_none());
+
+        let (expired, mut waiting, expired_path) = grant();
+        grants().lock().unwrap().get_mut(&expired.0).unwrap().deadline = Instant::now();
+        assert!(claim(&expired.0, &expired_path, Some("test"), link(&nonce)).is_none());
+        drop(expired);
+        assert!(matches!(
+            waiting.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+
+        let (pending, _receiver, path) = grant();
+        carrier.mark_closed();
+        assert!(claim(&pending.0, &path, Some("test"), link(&nonce)).is_none());
+    }
 }

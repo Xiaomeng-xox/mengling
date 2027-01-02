@@ -4,6 +4,10 @@ version = "0.3.0"
 edition = "2024"
 [dependencies]
 quiche = "=0.30.2"
+boring = "=5.7.2"
+boring-sys = "=5.7.2"
+foreign-types = "0.5"
+tokio-boring = "5"
 octets = "0.3.7"
 anyhow = "1"
 tokio = {version="1",features=["rt-multi-thread","macros","net","sync","time","signal","io-util"]}
@@ -17,6 +21,7 @@ h2 = "0.4"
 http = "1"
 bytes = "1"
 hex = "0.4"
+zeroize = "1"
 rusqlite = {version="0.37",features=["bundled"]}
 humantime = "2"
 

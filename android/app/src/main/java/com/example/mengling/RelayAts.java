@@ -29,6 +29,19 @@ final class RelayAts {
     return enabled ? packets : 1;
   }
 
+  // At most two full frames per flush, and only after sustained fast writes.
+  // Never hold the first frame, a short request or data subject to pacing.
+  boolean canPairTcp(int n, boolean pending, boolean paced) {
+    return enabled && !pending && !paced && n == RelayFrame.TCP_MAX && batches > 0
+        && budget == MAX_BATCH_BYTES && pressure <= 64 && !paddingBusy();
+  }
+
+  int udpWriteLimit(UdpPending queue, long age) {
+    if (!enabled || batches == 0 || packets >= MAX_BATCH_PACKETS || pressure > 64
+        || age >= 50000000L || paddingBusy() || budget < 32768) return batchLimit();
+    return queue.bulkReady(packets) ? Math.min(MAX_BATCH_PACKETS, packets * 2) : packets;
+  }
+
   int batchBytes() {
     return enabled ? budget : RelayFrame.UDP_MAX + 4 + RelayFrame.DATA_MAX;
   }
@@ -110,6 +123,8 @@ final class RelayAts {
       burst = Math.min(524288L, Math.max(32768L, rate / 50));
       tokens = burst;
     }
+
+    boolean paced() { return rate != 0; }
 
     private void refill() {
       long now = System.nanoTime();

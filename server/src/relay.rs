@@ -56,124 +56,153 @@ fn response(code: u16) -> http::Response<()> {
 async fn write_h2(out: &mut h2::SendStream<Bytes>, data: Bytes) -> Result<()> {
     write_h2_measured(out, data, None).await.map(|_| ())
 }
+// Dropping a pending write (timeout, revocation or network change) must
+// release unused stream credit even if the caller keeps the stream alive.
+struct Reservation<'a> {
+    stream: &'a mut h2::SendStream<Bytes>,
+    activity: Option<&'a Activity>,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.stream.reserve_capacity(0);
+        if let Some(a) = self.activity {
+            a.wait_started.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 // 等待流窗口，再进入共享发送区，避免单流阻塞其他请求。
 async fn write_h2_measured(
     out: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
     activity: Option<&Activity>,
 ) -> Result<Option<usize>> {
-    let result = async {
-        let mut tail_after_yield = None;
-        // TCP relay uses backpressure and the outer authorization/lifecycle watcher.
-        // Keep bounded waits for UDP compatibility and standalone DNS responses.
-        let limit = match activity {
-            Some(a) if a.udp_identity.is_none() => None,
-            Some(_) => Some(Duration::from_secs(3)),
-            None => Some(Duration::from_secs(20)),
-        };
-        let mut last_progress = Instant::now();
-        while !data.is_empty() {
-            let quantum = activity.map_or(16384, |a| a.h2_quantum());
-            let requested = data.len().min(quantum);
-            // Reserve only a bounded quantum. A stalled stream never holds the FIFO
-            // gate while waiting for stream/connection credit. Short asynchronous
-            // capacity notifications alone are not congestion.
-            out.reserve_capacity(requested);
-            let mut credit_wait = Duration::ZERO;
-            if out.capacity() == 0 {
-                let remaining = limit.map(|v| v.saturating_sub(last_progress.elapsed()));
-                ensure!(
-                    !remaining.is_some_and(|v| v.is_zero()),
-                    "h2_capacity_timeout"
-                );
-                let started = Instant::now();
-                if let Some(a) = activity {
-                    a.wait_started
-                        .store(a.start.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
-                }
-                let result = match remaining {
-                    Some(v) => timeout(v, std::future::poll_fn(|cx| out.poll_capacity(cx)))
-                        .await
-                        .context("h2_capacity_timeout"),
-                    None => Ok(std::future::poll_fn(|cx| out.poll_capacity(cx)).await),
-                };
-                credit_wait = started.elapsed();
-                if let Some(a) = activity {
-                    a.wait_started.store(0, Ordering::Relaxed);
-                    a.wait_ms
-                        .fetch_add(credit_wait.as_millis() as u64, Ordering::Relaxed);
-                    a.waits.fetch_add(1, Ordering::Relaxed);
-                }
-                result?
-                    .ok_or_else(|| anyhow::anyhow!("closed"))?
-                    .context("h2_capacity")?;
-            }
-            // A zero-credit notification is not permission to enter the shared send gate.
-            // Keep the same no-progress deadline and cooperative fairness on this path.
-            if out.capacity() == 0 {
-                if let Some(a) = activity {
-                    a.h2_sample(credit_wait, 0, requested, quantum);
-                }
-                ensure!(
-                    !limit.is_some_and(|v| last_progress.elapsed() >= v),
-                    "h2_capacity_timeout"
-                );
-                tokio::task::yield_now().await;
-                tail_after_yield = Some(0);
-                continue;
-            }
-            let mut gate_wait = Duration::ZERO;
-            let gate = match activity.and_then(|a| a.send_gate.as_ref()) {
-                Some(g) => Some(match g.try_lock() {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        let remaining = limit.map(|v| v.saturating_sub(last_progress.elapsed()));
-                        ensure!(!remaining.is_some_and(|v| v.is_zero()), "h2_gate_timeout");
-                        let started = Instant::now();
-                        let result = match remaining {
-                            Some(v) => timeout(v, g.lock()).await.context("h2_gate_timeout"),
-                            None => Ok(g.lock().await),
-                        };
-                        gate_wait = started.elapsed();
-                        if let Some(a) = activity {
-                            a.h2_gate_waits.fetch_add(1, Ordering::Relaxed);
-                            a.h2_gate_wait_ms
-                                .fetch_add(gate_wait.as_millis() as u64, Ordering::Relaxed);
-                        }
-                        result?
-                    }
-                }),
-                None => None,
-            };
-            let n = out.capacity().min(requested);
-            if n > 0 {
-                out.send_data(data.split_to(n), false)?;
-                last_progress = Instant::now();
-                if let Some(tail) = tail_after_yield.as_mut() {
-                    *tail += n;
-                }
-            }
-            drop(gate);
+    let reservation = Reservation {
+        stream: out,
+        activity,
+    };
+    let out = &mut *reservation.stream;
+    let mut tail_after_yield = None;
+    // TCP relay uses backpressure and the outer authorization/lifecycle watcher.
+    // Keep bounded waits for UDP compatibility and standalone DNS responses.
+    let limit = match activity {
+        Some(a) if a.udp_identity.is_none() => None,
+        Some(_) => Some(Duration::from_secs(3)),
+        None => Some(Duration::from_secs(20)),
+    };
+    let mut last_progress = Instant::now();
+    while !data.is_empty() {
+        let quantum = activity.map_or(16384, |a| a.h2_quantum());
+        let requested = data.len().min(quantum);
+        // Reserve only a bounded quantum. A stalled stream never holds the FIFO
+        // gate while waiting for stream/connection credit. Short asynchronous
+        // capacity notifications alone are not congestion.
+        out.reserve_capacity(requested);
+        let mut credit_wait = Duration::ZERO;
+        if out.capacity() == 0 {
+            let remaining = limit.map(|v| v.saturating_sub(last_progress.elapsed()));
+            ensure!(
+                !remaining.is_some_and(|v| v.is_zero()),
+                "h2_capacity_timeout"
+            );
+            let started = Instant::now();
             if let Some(a) = activity {
-                a.h2_sample(credit_wait.saturating_add(gate_wait), n, requested, quantum);
+                a.wait_started
+                    .store(a.start.elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
             }
-            if !data.is_empty() {
-                // A peer repeatedly notifying zero capacity cannot reset the deadline.
-                ensure!(
-                    !limit.is_some_and(|v| last_progress.elapsed() >= v),
-                    "h2_capacity_timeout"
-                );
-                tokio::task::yield_now().await;
-                tail_after_yield = Some(0);
+            let result = match remaining {
+                Some(v) => timeout(v, std::future::poll_fn(|cx| out.poll_capacity(cx)))
+                    .await
+                    .context("h2_capacity_timeout"),
+                None => Ok(std::future::poll_fn(|cx| out.poll_capacity(cx)).await),
+            };
+            credit_wait = started.elapsed();
+            if let Some(a) = activity {
+                a.wait_started.store(0, Ordering::Relaxed);
+                a.credit_ns
+                    .fetch_add(credit_wait.as_nanos() as u64, Ordering::Relaxed);
+                a.waits.fetch_add(1, Ordering::Relaxed);
+            }
+            result?
+                .ok_or_else(|| anyhow::anyhow!("closed"))?
+                .context("h2_capacity")?;
+        }
+        // A zero-credit notification is not permission to enter the shared send gate.
+        // Keep the same no-progress deadline and cooperative fairness on this path.
+        if out.capacity() == 0 {
+            if let Some(a) = activity {
+                a.h2_sample(credit_wait, 0, requested, quantum);
+            }
+            ensure!(
+                !limit.is_some_and(|v| last_progress.elapsed() >= v),
+                "h2_capacity_timeout"
+            );
+            tokio::task::yield_now().await;
+            tail_after_yield = Some(0);
+            continue;
+        }
+        let mut gate_wait = Duration::ZERO;
+        let mut contended = false;
+        let gate = match activity.and_then(|a| a.send_gate.as_ref()) {
+            Some(g) => Some(match g.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    contended = true;
+                    let remaining = limit.map(|v| v.saturating_sub(last_progress.elapsed()));
+                    ensure!(!remaining.is_some_and(|v| v.is_zero()), "h2_gate_timeout");
+                    let started = Instant::now();
+                    let result = match remaining {
+                        Some(v) => timeout(v, g.lock()).await.context("h2_gate_timeout"),
+                        None => Ok(g.lock().await),
+                    };
+                    gate_wait = started.elapsed();
+                    if let Some(a) = activity {
+                        a.gate_ns
+                            .fetch_add(gate_wait.as_nanos() as u64, Ordering::Relaxed);
+                        a.h2_gate_waits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    result?
+                }
+            }),
+            None => None,
+        };
+        // On actual FIFO contention give the next writer a turn after 16 KiB.
+        // Uncontended bulk streams keep their 32 KiB fast path.
+        let turn = if contended {
+            requested.min(16384)
+        } else {
+            requested
+        };
+        let n = out.capacity().min(turn);
+        if n > 0 {
+            out.send_data(data.split_to(n), false)?;
+            last_progress = Instant::now();
+            if let Some(tail) = tail_after_yield.as_mut() {
+                *tail += n;
             }
         }
-        Ok::<Option<usize>, anyhow::Error>(tail_after_yield)
+        drop(gate);
+        if contended && requested > turn {
+            out.reserve_capacity(0);
+        }
+        if let Some(a) = activity {
+            if contended {
+                a.h2_streak.store(0, Ordering::Relaxed);
+            }
+            a.h2_sample(credit_wait.saturating_add(gate_wait), n, requested, quantum);
+        }
+        if !data.is_empty() {
+            // A peer repeatedly notifying zero capacity cannot reset the deadline.
+            ensure!(
+                !limit.is_some_and(|v| last_progress.elapsed() >= v),
+                "h2_capacity_timeout"
+            );
+            tokio::task::yield_now().await;
+            tail_after_yield = Some(0);
+        }
     }
-    .await;
-    // Release unused connection credit on both success and error. Cancellation
-    // by the caller still follows the existing stream reset path.
-    out.reserve_capacity(0);
-    result
+    Ok(tail_after_yield)
 }
 // A TCP stream is idle only if neither direction makes progress. A download
 // must not be cancelled just because the upload has no payload.
@@ -253,13 +282,12 @@ impl Meter {
     }
 }
 
-struct Activity {
+pub(crate) struct Activity {
     meter: Option<Meter>,
     measured: Option<diagnostic::SessionCount>,
     h2_streak: AtomicU64,
     h2_large_sends: AtomicU64,
     h2_gate_waits: AtomicU64,
-    h2_gate_wait_ms: AtomicU64,
     send_gate: Option<Arc<tokio::sync::Mutex<()>>>,
     ats_enabled: bool,
     ppl_enabled: bool,
@@ -283,7 +311,8 @@ struct Activity {
     up: AtomicU64,
     down: AtomicU64,
     waits: AtomicU64,
-    wait_ms: AtomicU64,
+    credit_ns: AtomicU64,
+    gate_ns: AtomicU64,
     wait_started: AtomicU64,
     frame_up: AtomicU64,
     frame_down: AtomicU64,
@@ -310,7 +339,6 @@ impl Activity {
             h2_streak: AtomicU64::new(0),
             h2_large_sends: AtomicU64::new(0),
             h2_gate_waits: AtomicU64::new(0),
-            h2_gate_wait_ms: AtomicU64::new(0),
             send_gate: None,
             ats_enabled: false,
             ppl_enabled: true,
@@ -334,7 +362,8 @@ impl Activity {
             up: AtomicU64::new(0),
             down: AtomicU64::new(0),
             waits: AtomicU64::new(0),
-            wait_ms: AtomicU64::new(0),
+            credit_ns: AtomicU64::new(0),
+            gate_ns: AtomicU64::new(0),
             wait_started: AtomicU64::new(0),
             frame_up: AtomicU64::new(0),
             frame_down: AtomicU64::new(0),
@@ -352,6 +381,12 @@ impl Activity {
         a.ats_enabled = ats_enabled;
         a.ppl_enabled = ppl_enabled;
         a
+    }
+    fn total_wait_ms(&self) -> u64 {
+        self.credit_ns
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gate_ns.load(Ordering::Relaxed))
+            / 1_000_000
     }
     fn h2_quantum(&self) -> usize {
         if self.ats_enabled && self.h2_streak.load(Ordering::Relaxed) >= 8 {
@@ -437,6 +472,18 @@ impl Activity {
     fn udp_response_allowed(&self) -> bool {
         self.udp_has_sent.load(Ordering::Acquire)
     }
+    pub(crate) fn submitted(&self, bytes: usize) {
+        self.down.fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Some(c) = &self.measured {
+            c.totals.down.fetch_add(bytes as u64, Ordering::Relaxed);
+            c.totals.h3_submitted.fetch_add(1, Ordering::Relaxed);
+            c.totals
+                .h3_submitted_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        self.touch();
+    }
+
     fn touch(&self) {
         self.last_ms
             .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -539,14 +586,7 @@ async fn write_frame(
     activity.down_frame_open.store(true, Ordering::Relaxed);
     let started = Instant::now();
     let tail = write_h2_measured(out, buf.split_to(4 + n + p).freeze(), Some(activity)).await?;
-    scheduler.observe_write(
-        activity
-            .wait_ms
-            .load(Ordering::Relaxed)
-            .saturating_add(activity.h2_gate_wait_ms.load(Ordering::Relaxed)),
-        started.elapsed(),
-        queue_age,
-    );
+    scheduler.observe_write(activity.total_wait_ms(), started.elapsed(), queue_age);
     activity.down_frame_open.store(false, Ordering::Relaxed);
     activity
         .frame_down
@@ -774,7 +814,7 @@ fn pressure(
     previous: &mut (u64, u64, u64, u64, u64),
 ) {
     let now = (
-        a.wait_ms.load(Ordering::Relaxed),
+        a.credit_ns.load(Ordering::Relaxed) / 1_000_000,
         a.udp_rate_drop.load(Ordering::Relaxed),
         a.udp_send_drop.load(Ordering::Relaxed),
         a.udp_oversize.load(Ordering::Relaxed),
@@ -1803,6 +1843,23 @@ fn dns_admission(s: &State, id: &str) -> Option<admission::Lease<String>> {
     DNS.get_or_init(|| admission::Limits::new(usize::MAX))
         .acquire_below(id.to_owned(), ceiling)
 }
+
+fn capacity_response(path: &str, code: u16, global: bool) -> http::Response<()> {
+    let mut reply = response(code);
+    let scope = match path {
+        TCP => "tcp",
+        UDP => "udp",
+        DNS | DNS_TCP => "dns",
+        _ => return reply,
+    };
+    if !global {
+        reply
+            .headers_mut()
+            .insert("x-ml-pressure", http::HeaderValue::from_static(scope));
+    }
+    reply
+}
+
 pub async fn serve(
     s: Arc<State>,
     c: Arc<vpn::Connection>,
@@ -1885,7 +1942,9 @@ pub async fn serve(
             diagnostic::event(format!(
                 "WARN flow={flow} carrier={carrier} kind={kind} stage=admission outcome=device_capacity"
             ));
-            return send(tx, 429, String::new());
+            let reply = capacity_response(&path, 429, s.relay_overload.growth_blocked());
+            let _ = tx.send_response(reply, true);
+            return;
         };
         Some(slot)
     } else {
@@ -1893,7 +1952,9 @@ pub async fn serve(
     };
     let _dns_fair = if path == DNS || path == DNS_TCP {
         let Some(guard) = dns_admission(&s, &id) else {
-            return send(tx, 429, String::new());
+            let reply = capacity_response(&path, 429, s.relay_overload.growth_blocked());
+            let _ = tx.send_response(reply, true);
+            return;
         };
         Some(guard)
     } else {
@@ -1915,7 +1976,9 @@ pub async fn serve(
             "WARN flow={flow} kind={kind} stage=admission outcome=capacity available={}",
             pool.available_permits()
         ));
-        return send(tx, 503, String::new());
+        let reply = capacity_response(&path, 503, s.relay_overload.growth_blocked());
+        let _ = tx.send_response(reply, true);
+        return;
     };
     let code = authorization(&s, &c, &id, false).await;
     if code != 200 {
@@ -1953,6 +2016,7 @@ pub async fn serve(
             .get("x-ml-target")
             .and_then(|h| h.to_str().ok());
         let monitor = version == Some("monitor-v1");
+        let stages = req.headers().get("x-ml-h3-stats").is_some_and(|v| v == "1");
         let v2 = version == Some("dns-list-v2");
         let quota_only = version == Some("quota-v1");
         let extended = quota_only || v2 || version == Some("dns-list-v1");
@@ -1967,9 +2031,10 @@ pub async fn serve(
             if !s.monitor_devices.contains(&id) {
                 return send(tx, 403, String::new());
             }
+            let counters = s.counters.clone();
             let Ok(Ok(mut data)) = timeout(
                 Duration::from_millis(800),
-                task_lifecycle::run_blocking(diagnostic::process_sample),
+                task_lifecycle::run_blocking(move || diagnostic::process_sample(&counters)),
             )
             .await
             else {
@@ -1981,6 +2046,16 @@ pub async fn serve(
             }
             data["tcp_sample_sent"] = s.counters.tcp_sent.load(Ordering::Relaxed).into();
             data["tcp_sample_retried"] = s.counters.tcp_retried.load(Ordering::Relaxed).into();
+            data["h3_queued"] = s.counters.h3_queued.load(Ordering::Relaxed).into();
+            data["h3_queued_bytes"] = s.counters.h3_queued_bytes.load(Ordering::Relaxed).into();
+            data["h3_submitted"] = s.counters.h3_submitted.load(Ordering::Relaxed).into();
+            data["h3_submitted_bytes"] =
+                s.counters.h3_submitted_bytes.load(Ordering::Relaxed).into();
+            if stages {
+                data["handshake_v1"] = serde_json::json!({"h2":crate::handshake::H2.sample(),"h3":crate::handshake::H3.sample()});
+                data["h3_up_v1"] = s.counters.h3_up.sample();
+                data["h3_down_v1"] = s.counters.h3_down.sample();
+            }
             data["h3_queue_full"] = s.counters.h3_queue_full.load(Ordering::Relaxed).into();
             if s.h3_active.load(Ordering::Acquire) {
                 s.counters.request_paths.notify_one();
@@ -2065,8 +2140,9 @@ pub async fn serve(
                 serde_json::json!({"quotas":quotas,"auth_remaining_seconds":remaining}).to_string(),
             );
         }
+        let ipv6 = s.relay_ipv6_enabled && egress::refresh_ipv6().await;
         // Advertise only the effective configured resolver set.
-        let mut status = serde_json::json!({"dns": primary.to_string(), "tcp_transform":ppl::VERSION, "dns_transport":"dot-strict-v1", "dns_transport_v2":"doh-dot-v1", "dns_plan":"v3", "dns_configured":!resolvers.is_empty(), "dns_fallback":if s.policy.dns_system_fallback {"system-v1"} else {"off"}, "auth_remaining_seconds":remaining, "egress_ipv4_probe":"", "carrier_reauth":"v1", "pool_growth_allowed":!s.relay_overload.growth_blocked(),  "ipv6_tcp":if s.relay_ipv6_enabled&&egress::ipv6_ready() {"v1"} else {"off"}, "udp_relay":if s.relay_udp_enabled {ppl::VERSION} else {"off"}, "direct_check":"v1", "tcp_fqdn":if s.policy.dns_enabled {"v1"} else {"off"}, "udp_fqdn":if s.relay_udp_enabled && s.policy.dns_enabled {"v1"} else {"off"}, "resolvers": resolvers.iter().map(ToString::to_string).collect::<Vec<_>>()});
+        let mut status = serde_json::json!({"dns": primary.to_string(), "tcp_transform":ppl::VERSION, "dns_transport":"dot-strict-v1", "dns_transport_v2":"doh-dot-v1", "dns_plan":"v3", "dns_configured":!resolvers.is_empty(), "dns_fallback":if s.policy.dns_system_fallback {"system-v1"} else {"off"}, "auth_remaining_seconds":remaining, "egress_ipv4_probe":"", "carrier_reauth":"v1", "pool_growth_allowed":!s.relay_overload.growth_blocked(),  "ipv6_tcp":if ipv6 {"v1"} else {"off"}, "udp_relay":if s.relay_udp_enabled {ppl::VERSION} else {"off"}, "direct_check":"v1", "tcp_fqdn":if s.policy.dns_enabled {"v1"} else {"off"}, "udp_fqdn":if s.relay_udp_enabled && s.policy.dns_enabled {"v1"} else {"off"}, "resolvers": resolvers.iter().map(ToString::to_string).collect::<Vec<_>>()});
         status["quotas"] = quotas;
         status["h3_udp"] = serde_json::json!(if s.h3_failed.load(Ordering::Acquire) {
             "error"
@@ -2245,7 +2321,7 @@ pub async fn serve(
     let Some(meta) = req.headers().get("x-ml-meta").and_then(|v| v.to_str().ok()) else {
         return send(tx, 400, String::new());
     };
-    let (target, key) = match ppl::open_target(meta, true) {
+    let (target, key) = match ppl::open_target(meta, &id) {
         Ok(v) => v,
         Err(e) => {
             return send(
@@ -2495,15 +2571,17 @@ pub async fn serve(
         out.send_reset(h2::Reason::CANCEL);
     }
     diagnostic::event(format!(
-        "INFO flow={flow} carrier={carrier} kind=tcp outcome={result} duration_ms={} up={} down={} h2_waits={} h2_wait_ms={} h2_large_sends={} h2_gate_waits={} h2_gate_wait_ms={} frame_up={} frame_down={} frames_up={} frames_down={} batches_down={} max_batch_frames={}",
+        "INFO flow={flow} carrier={carrier} kind=tcp outcome={result} duration_ms={} up={} down={} h2_waits={} h2_wait_ms={} h2_large_sends={} h2_gate_waits={} h2_gate_wait_ms={} h2_credit_ns={} h2_gate_ns={} frame_up={} frame_down={} frames_up={} frames_down={} batches_down={} max_batch_frames={}",
         activity.start.elapsed().as_millis(),
         activity.up.load(Ordering::Relaxed),
         activity.down.load(Ordering::Relaxed),
         activity.waits.load(Ordering::Relaxed),
-        activity.wait_ms.load(Ordering::Relaxed),
+        activity.credit_ns.load(Ordering::Relaxed) / 1_000_000,
         activity.h2_large_sends.load(Ordering::Relaxed),
         activity.h2_gate_waits.load(Ordering::Relaxed),
-        activity.h2_gate_wait_ms.load(Ordering::Relaxed),
+        activity.gate_ns.load(Ordering::Relaxed) / 1_000_000,
+        activity.credit_ns.load(Ordering::Relaxed),
+        activity.gate_ns.load(Ordering::Relaxed),
         activity.frame_up.load(Ordering::Relaxed),
         activity.frame_down.load(Ordering::Relaxed),
         activity.frames_up.load(Ordering::Relaxed),
@@ -3327,14 +3405,7 @@ async fn udp_download(
         let tail = write_h2_measured(out, wire, Some(activity))
             .await
             .context("udp_h2_write")?;
-        scheduler.observe_write(
-            activity
-                .wait_ms
-                .load(Ordering::Relaxed)
-                .saturating_add(activity.h2_gate_wait_ms.load(Ordering::Relaxed)),
-            started.elapsed(),
-            queue_age,
-        );
+        scheduler.observe_write(activity.total_wait_ms(), started.elapsed(), queue_age);
         activity.down_frame_open.store(false, Ordering::Relaxed);
         activity
             .frame_down
@@ -3490,6 +3561,7 @@ async fn serve_udp(
             dest.ip(),
             s.relay_udp_budgets.clone(),
         ));
+        let activity = Arc::new(activity);
         if authorization(&s, &c, &id, false).await == 200 {
             tokio::select! {
                 _=udp_watch(s,c,id,&activity,flow)=>{},
@@ -3552,15 +3624,17 @@ async fn serve_udp(
     }
     activity.log_udp_drops(flow, "h2");
     diagnostic::event(format!(
-        "INFO flow={flow} carrier={carrier} kind=udp outcome={result} duration_ms={} up={} down={} h2_waits={} h2_wait_ms={} h2_large_sends={} h2_gate_waits={} h2_gate_wait_ms={} frame_up={} frame_down={} frames_up={} frames_down={} batches_down={} max_batch_frames={} udp_oversize={} udp_rate_drops={} udp_budget_waits={} udp_budget_recovered={} udp_send_timeout_drops={} udp_batch_expired={}",
+        "INFO flow={flow} carrier={carrier} kind=udp outcome={result} duration_ms={} up={} down={} h2_waits={} h2_wait_ms={} h2_large_sends={} h2_gate_waits={} h2_gate_wait_ms={} h2_credit_ns={} h2_gate_ns={} frame_up={} frame_down={} frames_up={} frames_down={} batches_down={} max_batch_frames={} udp_oversize={} udp_rate_drops={} udp_budget_waits={} udp_budget_recovered={} udp_send_timeout_drops={} udp_batch_expired={}",
         activity.start.elapsed().as_millis(),
         activity.up.load(Ordering::Relaxed),
         activity.down.load(Ordering::Relaxed),
         activity.waits.load(Ordering::Relaxed),
-        activity.wait_ms.load(Ordering::Relaxed),
+        activity.credit_ns.load(Ordering::Relaxed) / 1_000_000,
         activity.h2_large_sends.load(Ordering::Relaxed),
         activity.h2_gate_waits.load(Ordering::Relaxed),
-        activity.h2_gate_wait_ms.load(Ordering::Relaxed),
+        activity.gate_ns.load(Ordering::Relaxed) / 1_000_000,
+        activity.credit_ns.load(Ordering::Relaxed),
+        activity.gate_ns.load(Ordering::Relaxed),
         activity.frame_up.load(Ordering::Relaxed),
         activity.frame_down.load(Ordering::Relaxed),
         activity.frames_up.load(Ordering::Relaxed),
@@ -3576,9 +3650,9 @@ async fn serve_udp(
     ));
 }
 
-
-
-async fn h3_packets(socket: &UdpSocket, activity: &Activity, link: &mut crate::h3_flow::Link) {
+async fn h3_packets(socket: &UdpSocket, activity: &Arc<Activity>, link: &mut crate::h3_flow::Link) {
+    use crate::diagnostic::{Outcome, Transit};
+    let down_meter = activity.measured.as_ref().map(|c| &c.totals.h3_down);
     let Some(identity) = activity.udp_identity.as_ref() else {
         return;
     };
@@ -3590,31 +3664,46 @@ async fn h3_packets(socket: &UdpSocket, activity: &Activity, link: &mut crate::h
         // Drops still cost work, but must not extend the idle lifetime.
         let (size, forwarded) = tokio::select! {
             msg=link.up.recv()=>{
-                let Some((packet,offset))=msg else{break};
+                let Some((packet,offset,mut trace))=msg else{break};
+                trace.dequeue();
                 let data=&packet[offset..];
                 // A reset stream may still have buffered uplink datagrams.
                 if link.up.is_closed(){break;}
                 let n=data.len();
                 if policy::rtc_packet(data){
+                    trace.finish(Outcome::Filtered);
                     activity.udp_policy_drop.fetch_add(1,Ordering::Relaxed);
                     (n,false)
                 }else if !activity.udp_allow(n,false,&mut up){
+                    trace.finish(Outcome::Filtered);
                     activity.udp_drop();
                     (n,false)
                 }else{
-                    if activity.charge(n).await.is_err(){break;}
+                    if activity.charge(n).await.is_err() {
+                        trace.finish(Outcome::Filtered);
+                        break;
+                    }
                     match socket.try_send(data) {
                         Ok(m) if m==n=>{
+                            trace.finish(Outcome::Submitted);
                             activity.udp_sent();
                             activity.up.fetch_add(n as u64,Ordering::Relaxed);if let Some(c)=&activity.measured{c.totals.up.fetch_add(n as u64,Ordering::Relaxed);}
                             (n,true)
                         }
-                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{activity.udp_socket_busy.fetch_add(1,Ordering::Relaxed);(n,false)},
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            trace.finish(Outcome::Full);
+                            activity.udp_socket_busy.fetch_add(1, Ordering::Relaxed);
+                            (n, false)
+                        }
                         Err(e) if e.raw_os_error()==Some(libc::EMSGSIZE)=>{
+                            trace.finish(Outcome::Oversized);
                             activity.udp_oversize.fetch_add(1,Ordering::Relaxed);
                             (n,false)
                         }
-                        _=>break,
+                        _ => {
+                            trace.finish(Outcome::Failed);
+                            break;
+                        }
                     }
                 }
             }
@@ -3628,31 +3717,48 @@ async fn h3_packets(socket: &UdpSocket, activity: &Activity, link: &mut crate::h
                     }
                     Err(_)=>break,
                 };
+                let mut trace = Transit::new(down_meter, n);
                 if n>=buf.len(){
+                    trace.finish(Outcome::Oversized);
                     activity.udp_oversize.fetch_add(1,Ordering::Relaxed);
                     (n,false)
                 }else if !activity.udp_response_allowed(){
+                    trace.finish(Outcome::Filtered);
                     activity.udp_policy_drop.fetch_add(1,Ordering::Relaxed);
                     (n,false)
                 }else if !activity.udp_allow(n,true,&mut down){
+                    trace.finish(Outcome::Filtered);
                     activity.udp_drop();
                     (n,false)
                 }else{
                     // Reserve before copying, as in the uplink listener.
                     match link.down.try_reserve(){
                         Ok(permit)=>{
-                            let Some(reply)=link.datagram(&buf[..n]) else{
+                            let Some(mut reply)=link.datagram(&buf[..n], activity) else{
+                                trace.finish(Outcome::Oversized);
                                 drop(permit);
                                 activity.udp_oversize.fetch_add(1,Ordering::Relaxed);
                                 scheduler.progress(n.max(1)).await;
                                 continue;
                             };
-                            if activity.charge(n).await.is_err(){break;}
+                            // Quota covers admitted payload, even if QUIC later drops it.
+                            if activity.charge(n).await.is_err() {
+                                trace.finish(Outcome::Filtered);
+                                break;
+                            }
+                            if let Some(c) = &activity.measured {
+                                c.totals.h3_queued.fetch_add(1, Ordering::Relaxed);
+                                c.totals.h3_queued_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            if let Some(packet) = reply.data.as_mut() {
+                                trace.enqueue();
+                                packet.trace = trace;
+                            }
                             permit.send(reply);
-                            activity.down.fetch_add(n as u64,Ordering::Relaxed);if let Some(c)=&activity.measured{c.totals.down.fetch_add(n as u64,Ordering::Relaxed);}
-                            (n,true)
+                            (n,false)
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_))=>{
+                            trace.finish(Outcome::Full);
                             activity.udp_queue_drop.fetch_add(1,Ordering::Relaxed);
                             if let Some(c) = &activity.measured {
                                 c.totals.h3_queue_full.fetch_add(1,Ordering::Relaxed);
@@ -3712,3 +3818,64 @@ pub(crate) fn socket_buffers(socket: &UdpSocket, request: u32, tag: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_scope_is_explicit_only_for_local_limits() {
+        for (path, scope) in [(DNS, "dns"), (DNS_TCP, "dns"), (TCP, "tcp"), (UDP, "udp")] {
+            assert_eq!(
+                capacity_response(path, 429, false).headers()["x-ml-pressure"],
+                scope
+            );
+            assert!(
+                !capacity_response(path, 503, true)
+                    .headers()
+                    .contains_key("x-ml-pressure")
+            );
+        }
+        assert!(
+            !capacity_response(STATUS, 503, false)
+                .headers()
+                .contains_key("x-ml-pressure")
+        );
+    }
+
+    #[test]
+    fn h3_queue_does_not_extend_mapping_lifetime() {
+        let mut state = Activity::new();
+        state.start -= Duration::from_secs(2);
+        let state = Arc::new(state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let link = crate::h3_flow::Link {
+            reap: Arc::new(tokio::sync::Notify::new()),
+            up: tokio::sync::mpsc::channel(1).1,
+            down: tx,
+            cid: [0; 16],
+            stream: 4,
+            nonce: "test".into(),
+        };
+        link.down
+            .try_send(link.datagram(b"abc", &state).unwrap())
+            .unwrap();
+        assert!(link.down.try_reserve().is_err());
+        let packet = rx.try_recv().unwrap().data.unwrap();
+        assert!(state.idle(1));
+        assert_eq!(state.down.load(Ordering::Relaxed), 0);
+        packet
+            .activity
+            .upgrade()
+            .unwrap()
+            .submitted(packet.payload_len);
+        assert!(!state.idle(1));
+        assert_eq!(state.down.load(Ordering::Relaxed), 3);
+        drop(state);
+        assert!(packet.activity.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+#[path = "h2_write_tests.rs"]
+mod h2_write_tests;

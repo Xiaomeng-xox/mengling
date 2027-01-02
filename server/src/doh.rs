@@ -507,7 +507,33 @@ fn dot_spec_matches(configured: &str, spec: &str) -> bool {
     a.host().eq_ignore_ascii_case(b.host())
         && a.port_u16().unwrap_or(853) == b.port_u16().unwrap_or(853)
 }
+// Canonicalize only the authority. Endpoint paths remain byte-for-byte allowlisted.
+fn doh_spec(spec: &str) -> Option<(String, u16, &str)> {
+    let (scheme, rest) = spec.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    if !scheme.eq_ignore_ascii_case("https") || path.is_empty()
+        || path.contains(['?', '#']) || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((name, digits)) if digits.bytes().all(|b| b.is_ascii_digit()) =>
+            (name, digits.parse::<u16>().ok()?),
+        Some(_) => return None,
+        None => (authority, 443),
+    };
+    if port == 0 || !policy::valid(host) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port, path))
+}
+
 pub(crate) fn client_resolver(policy: &policy::Policy, spec: &str) -> Option<ClientResolver> {
+    let doh = doh_spec(spec);
+    if spec.contains("://") && !spec.starts_with("tls://") && !spec.starts_with("dot://") && doh.is_none() {
+        return None;
+    }
+    let matches_doh = |e: &Endpoint| doh.is_some()
+        && e.doh_url.as_deref().and_then(doh_spec) == doh;
     let choice = if let Ok(ip) = spec.parse::<std::net::Ipv4Addr>() {
         if !policy.supports_resolver(ip) && builtin_doh_host(ip).is_none() {
             return None;
@@ -519,7 +545,7 @@ pub(crate) fn client_resolver(policy: &policy::Policy, spec: &str) -> Option<Cli
     } else if let Some(e) = policy
         .dns_endpoints
         .iter()
-        .find(|e| e.doh_url.as_deref() == Some(spec))
+        .find(|e| matches_doh(e))
     {
         ClientResolver {
             ip: e.bootstrap,
@@ -535,11 +561,11 @@ pub(crate) fn client_resolver(policy: &policy::Policy, spec: &str) -> Option<Cli
             transport: ClientTransport::Dot,
         }
     } else {
-        let (host, transport) = if let Some(x) = spec
-            .strip_prefix("https://")
-            .and_then(|v| v.strip_suffix("/dns-query"))
-        {
-            (x, ClientTransport::Doh)
+        let (host, transport) = if let Some((host, port, path)) = &doh {
+            if *port != 443 || *path != "dns-query" {
+                return None;
+            }
+            (host.as_str(), ClientTransport::Doh)
         } else {
             let x = spec
                 .strip_prefix("tls://")
@@ -565,7 +591,7 @@ pub(crate) fn client_resolver(policy: &policy::Policy, spec: &str) -> Option<Cli
         .iter()
         .find(|e| e.bootstrap == choice.ip)
     {
-        if choice.transport == ClientTransport::Doh && e.doh_url.as_deref() != Some(spec) {
+        if choice.transport == ClientTransport::Doh && !matches_doh(e) {
             return None;
         }
         if choice.transport == ClientTransport::Dot
@@ -970,3 +996,24 @@ fn route_addresses(
 }
 
 
+
+#[test]
+fn resolver_default_port_only() {
+    let mut p = policy::Policy::default();
+    let expected = client_resolver(&p, "https://dns.google/dns-query");
+    assert!(expected.is_some());
+    p.dns_endpoints.push(Endpoint {
+        bootstrap: [9, 9, 9, 9].into(),
+        doh_url: Some("https://RESOLVER.example:443/Custom".into()),
+        dot_server: None,
+        pool: Default::default(),
+    });
+    assert!(client_resolver(&p, "https://resolver.example/Custom").is_some());
+    assert!(client_resolver(&p, "https://resolver.example/custom").is_none());
+    assert!(client_resolver(&p, "https://dns.quad9.net/dns-query").is_none());
+    assert_eq!(client_resolver(&p, "https://DNS.GOOGLE:443/dns-query"), expected);
+    for url in ["https://dns.google:444/dns-query", "https://dns.google/DNS-query",
+        "https://dns.google:99999/dns-query", "https://dns.google/dns-query?x"] {
+        assert!(client_resolver(&p, url).is_none());
+    }
+}
