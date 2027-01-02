@@ -1,4 +1,4 @@
-# 隐私说明（发布前待维护者确认） / Privacy (pending verification)
+# 隐私说明 / Privacy
 梦灵为自托管网络软件。设备认证、授权、路由、DNS、连接状态和诊断可能涉及设备公钥、网络地址及运行信息。实际处理范围取决于版本、节点配置和运营者。节点运营者应说明日志、保存期限、访问权限和删除方式。分享诊断前应脱敏。本文不承诺零日志、匿名性或无第三方网络请求；发布前须核对实际数据流、默认设置及留存机制。
 MengLing is self-hosted networking software. Authentication, authorization, routing, DNS and diagnostics may involve device public keys, network addresses and operational information. Actual processing depends on the version, configuration and operator. Operators should disclose logging, retention, access and deletion practices. Redact diagnostics before sharing. This draft does not promise zero logging, anonymity or absence of third-party requests; verify actual data flows and defaults before publication.
 
